@@ -9,7 +9,7 @@ mod state;
 mod storage;
 
 use std::error::Error;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 
 use gellyfin_core::Device;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -46,6 +46,8 @@ fn setup(app: &mut App) -> Result<(), Box<dyn Error>> {
         session: RwLock::new(None),
         watched_hours: AtomicU64::new(0),
         playback: Mutex::new(None),
+        quick_connect: Mutex::new(None),
+        discord_enabled: AtomicBool::new(true),
     });
     Ok(())
 }
@@ -76,11 +78,24 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             commands::connect,
             commands::login,
+            commands::quick_connect_start,
+            commands::quick_connect_poll,
+            commands::accounts,
+            commands::switch_account,
+            commands::set_discord_enabled,
+            commands::open_url,
+            commands::library_filters,
+            commands::children,
+            commands::playlist_items,
+            commands::shuffled,
+            commands::person_items,
+            commands::local_trailers,
             commands::restore_session,
             commands::logout,
             commands::views,
             commands::library_items,
             commands::item,
+            commands::similar,
             commands::seasons,
             commands::episodes,
             commands::resume_items,

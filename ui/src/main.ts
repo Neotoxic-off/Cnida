@@ -6,8 +6,9 @@ import { button, h, icon, iconButton } from "./dom.ts";
 import { errorMessage, routeKey } from "./format.ts";
 import { loginView } from "./login.ts";
 import { createPlayer, type PlayerView } from "./player.ts";
+import { loadPrefs } from "./prefs.ts";
 import { forgetStats } from "./stats.ts";
-import type { AppContext, PlaybackClosed, Route, SessionInfo } from "./types.ts";
+import type { AppContext, NowPlaying, PlaybackClosed, PlayOptions, Route, SessionInfo } from "./types.ts";
 import { buildView, skeletonView } from "./views.ts";
 
 const TOAST_MS: number = 6000;
@@ -59,6 +60,8 @@ let stack: Route[] = [HOME];
 let forwardStack: Route[] = [];
 let renderToken: number = 0;
 let toastTimer: number = 0;
+/** The sign-in page is shown to add an account while another one is still in use. */
+let addingAccount: boolean = false;
 
 toast.append(icon("alert"), toastText);
 
@@ -85,7 +88,7 @@ function forgetWatchState(): void {
 function leavePage(): void {
   const cached: CachedView | undefined = cache.get(routeKey(currentRoute()));
   if (cached !== undefined) {
-    cached.scrollY = window.scrollY;
+    cached.scrollY = shell?.main.scrollTop ?? 0;
     // Coming back must show the page as it was, not replay its entrance.
     cached.element.classList.add("seen");
   }
@@ -101,6 +104,7 @@ const player: PlayerView = createPlayer(
     void render();
   },
   notify,
+  (itemId: string, queue: readonly string[]): void => play(itemId, false, { queue }),
 );
 
 function navigate(route: Route): void {
@@ -111,7 +115,7 @@ function navigate(route: Route): void {
   forwardStack = [];
   if (route.name === "home") {
     stack = [HOME];
-  } else if (route.name === "favorites" || route.name === "stats" || route.name === "search") {
+  } else if (route.name === "favorites" || route.name === "stats" || route.name === "search" || route.name === "settings") {
     stack = [HOME, route];
   } else {
     stack.push(route);
@@ -139,25 +143,27 @@ function forward(): void {
   }
 }
 
-function play(itemId: string, resume: boolean): void {
+function play(itemId: string, resume: boolean, options: PlayOptions = {}): void {
+  const queue: readonly string[] = options.queue ?? [];
   player.open();
-  api.play(itemId, resume).catch((error: unknown): void => {
-    player.close();
-    notify(errorMessage(error));
-  });
+  api
+    .play(itemId, resume, options.sourceId ?? null)
+    .then((info: NowPlaying): void => player.started(info, queue))
+    .catch((error: unknown): void => {
+      player.close();
+      notify(errorMessage(error));
+    });
 }
 
 // The header exists once, for the whole life of the window. It is also the title bar: the
 // window has no native frame, so it carries the window buttons and can be dragged.
 const backButton: HTMLButtonElement = iconButton("back", "Back (Alt+←)", back);
 const forwardButton: HTMLButtonElement = iconButton("arrowRight", "Forward (Alt+→)", forward);
-const brandText: HTMLElement = draggable(h("span", "brand-text", "Gellyfin"));
 const tabsHost: HTMLElement = h("nav", "tabs-nav");
 const sessionHost: HTMLElement = h("div", "header-session");
 tabsHost.setAttribute("aria-label", "Main");
 draggable(byId("titlebar")).replaceChildren(
   h("div", "header-nav", backButton, forwardButton),
-  draggable(h("div", "brand", draggable(h("span", "logo", "G")), brandText)),
   tabsHost,
   draggable(h("span", "spacer")),
   sessionHost,
@@ -165,7 +171,7 @@ draggable(byId("titlebar")).replaceChildren(
 );
 
 function updateHeader(): void {
-  const signedIn: boolean = session !== null;
+  const signedIn: boolean = session !== null && !addingAccount;
   backButton.hidden = forwardButton.hidden = !signedIn;
   backButton.disabled = stack.length < 2;
   forwardButton.disabled = forwardStack.length === 0;
@@ -175,18 +181,46 @@ function updateHeader(): void {
   }
 }
 
+/** Ends the session on screen; another saved account takes over when there is one. */
+function leaveSession(next: SessionInfo | null): void {
+  session = null;
+  shell = null;
+  stack = [HOME];
+  forwardStack = [];
+  forgetWatchState();
+  if (next === null) {
+    void render();
+  } else {
+    signIn(next);
+  }
+}
+
 function signOut(): void {
   api
     .logout()
-    .catch((error: unknown): void => notify(errorMessage(error)))
-    .finally((): void => {
-      session = null;
-      shell = null;
-      stack = [HOME];
-      forwardStack = [];
-      forgetWatchState();
-      void render();
+    .then(leaveSession)
+    .catch((error: unknown): void => {
+      notify(errorMessage(error));
+      leaveSession(null);
     });
+}
+
+function addAccount(): void {
+  addingAccount = true;
+  void render();
+}
+
+function cancelAddAccount(): void {
+  if (session !== null) {
+    signIn(session);
+  }
+}
+
+function switchAccount(index: number): void {
+  api
+    .switchAccount(index)
+    .then(signIn)
+    .catch((error: unknown): void => notify(errorMessage(error)));
 }
 
 function createShell(info: SessionInfo): Shell {
@@ -207,7 +241,7 @@ function createShell(info: SessionInfo): Shell {
   function tab(label: string, route: Route): Tab {
     return { route, element: button("nav-link", (): void => navigate(route), label) };
   }
-  const tabs: Tab[] = [tab("Home", HOME), tab("Favorites", { name: "favorites" }), tab("Stats", { name: "stats" })];
+  const tabs: Tab[] = [tab("Home", HOME), tab("Favorites", { name: "favorites" }), tab("Stats", { name: "stats" }), tab("Settings", { name: "settings" })];
   tabsHost.replaceChildren(...tabs.map((entry: Tab): HTMLButtonElement => entry.element));
 
   const avatar: HTMLElement = h("span", "avatar", info.userName.slice(0, 1), h("span", "status"));
@@ -236,6 +270,11 @@ function createShell(info: SessionInfo): Shell {
 /** Starts a session: builds its shell once. */
 function signIn(info: SessionInfo): void {
   const created: Shell = createShell(info);
+  // Also reached when switching accounts: nothing of the previous one may stay on screen.
+  addingAccount = false;
+  stack = [HOME];
+  forwardStack = [];
+  forgetWatchState();
   session = info;
   shell = created;
   root.replaceChildren(created.main);
@@ -249,7 +288,7 @@ function signIn(info: SessionInfo): void {
  */
 function swap(main: HTMLElement, view: HTMLElement, scrollY: number): void {
   main.replaceChildren(view);
-  window.scrollTo(0, scrollY);
+  main.scrollTop = scrollY;
 }
 
 async function render(): Promise<void> {
@@ -257,8 +296,8 @@ async function render(): Promise<void> {
   const info: SessionInfo | null = session;
   const frame: Shell | null = shell;
   updateHeader();
-  if (info === null || frame === null) {
-    root.replaceChildren(loginView(signIn));
+  if (info === null || frame === null || addingAccount) {
+    root.replaceChildren(loginView(signIn, addingAccount ? cancelAddAccount : null));
     return;
   }
   const route: Route = currentRoute();
@@ -277,6 +316,8 @@ async function render(): Promise<void> {
     navigate,
     play,
     notify,
+    addAccount,
+    switchAccount,
     invalidate: (): void => {
       // Keep the page on screen; drop the others so they reload with the new state.
       const shown: CachedView | undefined = cache.get(routeKey(currentRoute()));
@@ -333,6 +374,9 @@ window.addEventListener("mouseup", (event: MouseEvent): void => {
     forward();
   }
 });
+
+// The Discord switch lives in the settings of the UI: tell the app where it stands.
+api.setDiscordEnabled(loadPrefs().discord).catch((): void => undefined);
 
 // At launch: come back with the saved session when there is one, else show the sign-in page.
 updateHeader();

@@ -28,7 +28,12 @@ export type IconName =
   | "arrowRight"
   | "minimize"
   | "maximize"
-  | "close";
+  | "close"
+  | "speed"
+  | "skipBack"
+  | "skipForward"
+  | "list"
+  | "shuffle";
 
 const SVG_NAMESPACE: string = "http://www.w3.org/2000/svg";
 
@@ -63,6 +68,11 @@ const ICON_PATHS: Readonly<Record<IconName, string>> = {
   minimize: "M5 12h14",
   maximize: "M6 6h12v12H6z",
   close: "M6 6l12 12M18 6L6 18",
+  speed: "M12 14l4-4M5.2 18a9 9 0 1 1 13.6 0",
+  skipBack: "M19 20L9 12l10-8v16zM5 19V5",
+  skipForward: "M5 4l10 8-10 8V4zM19 5v14",
+  list: "M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01",
+  shuffle: "M16 3h5v5M4 20L21 3M21 16v5h-5M15 15l6 6M4 4l5 5",
 };
 
 /** Creates an element with a class and children. */

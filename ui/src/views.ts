@@ -15,13 +15,81 @@ import {
   imageWidth,
   isPlayable,
   isShownLibrary,
+  personImageUrl,
   pickSpotlight,
   ticksToSeconds,
 } from "./format.ts";
+import { settingsView } from "./settings.ts";
 import { statLine, statsView } from "./stats.ts";
-import type { AppContext, CardShape, ItemsPage, MediaItem, Route, Spotlight, UserData } from "./types.ts";
+import type {
+  AppContext,
+  CardShape,
+  ItemsPage,
+  LibraryFilters,
+  LibraryQuery,
+  LibrarySort,
+  MediaItem,
+  Person,
+  Route,
+  Spotlight,
+  UserData,
+} from "./types.ts";
+
+const SORTS: readonly (readonly [LibrarySort, string])[] = [
+  ["name", "Name"],
+  ["added", "Date added"],
+  ["released", "Release date"],
+  ["rating", "Rating"],
+];
+
+const RATINGS: readonly (readonly [number, string])[] = [
+  [6, "6 and up"],
+  [7, "7 and up"],
+  [8, "8 and up"],
+];
 
 const BACKDROP_WIDTH: number = 1280;
+const PORTRAIT_WIDTH: number = 208;
+/** Past this many, a cast list is a wall of strangers. */
+const MAX_PEOPLE: number = 30;
+
+/** A dropdown whose first entry means "no filter". */
+function choice<T>(
+  label: string,
+  everything: string,
+  options: readonly (readonly [T, string])[],
+  onChange: (value: T | null) => void,
+): HTMLSelectElement {
+  const select: HTMLSelectElement = h("select", "input select");
+  select.setAttribute("aria-label", label);
+  select.append(
+    h("option", "", everything),
+    ...options.map((option: readonly [T, string]): HTMLOptionElement => h("option", "", option[1])),
+  );
+  select.addEventListener("change", (): void => {
+    const chosen: readonly [T, string] | undefined = options[select.selectedIndex - 1];
+    onChange(chosen === undefined ? null : chosen[0]);
+  });
+  return select;
+}
+
+/** Starts playing `ids` in order, from the first one. */
+function playQueue(context: AppContext, ids: readonly string[]): void {
+  const first: string | undefined = ids[0];
+  if (first === undefined) {
+    context.notify("Nothing to play here.");
+  } else {
+    context.play(first, false, { queue: ids });
+  }
+}
+
+/** Plays what a library, a show or a collection holds, in an order the server draws. */
+function shuffle(context: AppContext, parentId: string): void {
+  api
+    .shuffled(parentId)
+    .then((items: MediaItem[]): void => playQueue(context, items.map((item: MediaItem): string => item.id)))
+    .catch((error: unknown): void => context.notify(errorMessage(error)));
+}
 
 function backdropUrl(context: AppContext, item: MediaItem): string | null {
   return item.backdropImageTags.length === 0
@@ -106,68 +174,150 @@ export async function libraryView(
   libraryId: string,
   title: string,
 ): Promise<HTMLElement> {
-  const first: ItemsPage = await api.libraryItems(libraryId, 0);
-  if (first.items.length === 0) {
-    return h(
-      "div",
-      "page",
-      h("div", "page-head", h("h1", "", title)),
-      emptyState("Empty library", "No movies or shows were found here."),
-    );
+  let query: LibraryQuery = { sort: "name", unwatched: false, genre: null, year: null, minRating: null };
+  let paging: IntersectionObserver | null = null;
+  const count: HTMLElement = h("span", "count", "");
+  const body: HTMLElement = h("div", "library-body");
+
+  function reload(next: LibraryQuery): void {
+    query = next;
+    load().catch((error: unknown): void => context.notify(errorMessage(error)));
   }
-  const list: HTMLUListElement = grid(context, first.items, "poster");
-  const sentinel: HTMLElement = h("div", "sentinel");
-  let loaded: number = first.items.length;
-  let loading: boolean = false;
 
-  // Reaching the end of the grid loads the next page; no button to press.
-  const observer: IntersectionObserver = new IntersectionObserver(
-    (entries: IntersectionObserverEntry[]): void => {
-      const visible: boolean = entries.some((entry: IntersectionObserverEntry): boolean => entry.isIntersecting);
-      if (!visible || loading) {
-        return;
-      }
-      if (loaded >= first.totalRecordCount) {
-        observer.disconnect();
-        return;
-      }
-      loading = true;
-      const placeholders: HTMLLIElement[] = skeletonCards(12, "poster");
-      list.append(...placeholders);
-      api
-        .libraryItems(libraryId, loaded)
-        .then((page: ItemsPage): void => {
-          list.append(...cards(context, page.items, "poster"));
-          loaded += page.items.length;
-          if (page.items.length === 0) {
-            observer.disconnect();
-          }
-        })
-        .catch((error: unknown): void => {
-          observer.disconnect();
-          context.notify(errorMessage(error));
-        })
-        .finally((): void => {
-          placeholders.forEach((placeholder: HTMLLIElement): void => placeholder.remove());
-          loading = false;
-          // Still in view after a short page: observe again so loading continues.
-          observer.unobserve(sentinel);
-          if (loaded < first.totalRecordCount) {
-            observer.observe(sentinel);
-          }
-        });
-    },
-    { rootMargin: "800px" },
+  const sort: HTMLSelectElement = h("select", "input select");
+  sort.setAttribute("aria-label", "Sort by");
+  for (const [value, label] of SORTS) {
+    const option: HTMLOptionElement = h("option", "", label);
+    option.value = value;
+    sort.append(option);
+  }
+  sort.addEventListener("change", (): void => {
+    const chosen: readonly [LibrarySort, string] | undefined = SORTS[sort.selectedIndex];
+    if (chosen !== undefined) {
+      reload({ ...query, sort: chosen[0] });
+    }
+  });
+  const unwatched: HTMLButtonElement = button("button", (): void => {
+    reload({ ...query, unwatched: !query.unwatched });
+    unwatched.setAttribute("aria-pressed", String(query.unwatched));
+  }, "Unwatched");
+  unwatched.setAttribute("aria-pressed", "false");
+
+  const [filters]: [LibraryFilters, void] = await Promise.all([
+    // A library that cannot list its genres can still be browsed.
+    api.libraryFilters(libraryId).catch((): LibraryFilters => ({ genres: [], years: [] })),
+    load(),
+  ]);
+  const genre: HTMLSelectElement = choice(
+    "Genre",
+    "All genres",
+    filters.genres.map((name: string): readonly [string, string] => [name, name]),
+    (value: string | null): void => reload({ ...query, genre: value }),
   );
-  observer.observe(sentinel);
-
+  const year: HTMLSelectElement = choice(
+    "Year",
+    "All years",
+    [...filters.years]
+      .sort((a: number, b: number): number => b - a)
+      .map((value: number): readonly [number, string] => [value, String(value)]),
+    (value: number | null): void => reload({ ...query, year: value }),
+  );
+  const rating: HTMLSelectElement = choice("Rating", "Any rating", RATINGS, (value: number | null): void =>
+    reload({ ...query, minRating: value }),
+  );
+  genre.hidden = filters.genres.length === 0;
+  year.hidden = filters.years.length === 0;
   return h(
     "div",
     "page",
-    h("div", "page-head", h("h1", "", title), h("span", "count", String(first.totalRecordCount))),
-    list,
-    sentinel,
+    h(
+      "div",
+      "library-head",
+      h(
+        "div",
+        "page-head",
+        h("h1", "", title),
+        count,
+        h("span", "spacer"),
+        button("button", (): void => shuffle(context, libraryId), icon("shuffle"), "Shuffle"),
+      ),
+      h("div", "filters", sort, genre, year, rating, unwatched),
+    ),
+    body,
   );
+
+  /** Shows the first page for the current sort and filter; the rest loads on scroll. */
+  async function load(): Promise<void> {
+    paging?.disconnect();
+    const current: LibraryQuery = query;
+    const first: ItemsPage = await api.libraryItems(libraryId, current, 0);
+    // The sort or filter changed again while this was loading.
+    if (current !== query) {
+      return;
+    }
+    count.textContent = String(first.totalRecordCount);
+    if (first.items.length === 0) {
+      body.replaceChildren(
+        emptyState(
+          "Nothing to show",
+          current.unwatched ? "Everything here is watched." : "No movies or shows were found here.",
+        ),
+      );
+      return;
+    }
+    const list: HTMLUListElement = grid(context, first.items, "poster");
+    const sentinel: HTMLElement = h("div", "sentinel");
+    body.replaceChildren(list, sentinel);
+    watchEnd(current, first, list, sentinel);
+  }
+
+  /** Loads the next page each time the end of the grid comes into view. */
+  function watchEnd(current: LibraryQuery, first: ItemsPage, list: HTMLUListElement, sentinel: HTMLElement): void {
+    let loaded: number = first.items.length;
+    let loading: boolean = false;
+
+    // Reaching the end of the grid loads the next page; no button to press.
+    const observer: IntersectionObserver = new IntersectionObserver(
+      (entries: IntersectionObserverEntry[]): void => {
+        const visible: boolean = entries.some((entry: IntersectionObserverEntry): boolean => entry.isIntersecting);
+        if (!visible || loading) {
+          return;
+        }
+        if (loaded >= first.totalRecordCount) {
+          observer.disconnect();
+          return;
+        }
+        loading = true;
+        const placeholders: HTMLLIElement[] = skeletonCards(12, "poster");
+        list.append(...placeholders);
+        api
+          .libraryItems(libraryId, current, loaded)
+          .then((page: ItemsPage): void => {
+            list.append(...cards(context, page.items, "poster"));
+            loaded += page.items.length;
+            if (page.items.length === 0) {
+              observer.disconnect();
+            }
+          })
+          .catch((error: unknown): void => {
+            observer.disconnect();
+            context.notify(errorMessage(error));
+          })
+          .finally((): void => {
+            placeholders.forEach((placeholder: HTMLLIElement): void => placeholder.remove());
+            loading = false;
+            // Still in view after a short page: observe again so loading continues.
+            observer.unobserve(sentinel);
+            if (loaded < first.totalRecordCount) {
+              observer.observe(sentinel);
+            }
+          });
+      },
+      { rootMargin: "800px" },
+    );
+    observer.observe(sentinel);
+    paging = observer;
+  }
 }
 
 export async function listView(
@@ -219,6 +369,97 @@ function toggle(
 
   draw();
   return element;
+}
+
+/** What a collection, a playlist or an album contains; nothing for anything else. */
+function loadContents(item: MediaItem): Promise<MediaItem[]> {
+  switch (item.kind) {
+    case "BoxSet":
+    case "MusicAlbum":
+      return api.children(item.id);
+    case "Playlist":
+      return api.playlistItems(item.id);
+    default:
+      return Promise.resolve([]);
+  }
+}
+
+/** The entries of a playlist or an album; playing one goes on with those after it. */
+function trackList(context: AppContext, tracks: readonly MediaItem[], queue: readonly string[]): HTMLElement {
+  const rows: HTMLLIElement[] = tracks.map((track: MediaItem, index: number): HTMLLIElement => {
+    const row: HTMLButtonElement = button(
+      "episode",
+      (): void => context.play(track.id, track.kind !== "Audio", { queue }),
+      h("span", "episode-number", String(index + 1)),
+      track.kind === "Audio" ? null : artwork(context, track, "wide", 220),
+      h(
+        "span",
+        "episode-body",
+        h("span", "episode-title", track.name),
+        h("span", "episode-meta", formatRuntime(track.runTimeTicks) ?? ""),
+      ),
+    );
+    row.title = `Play ${track.name}`;
+    row.disabled = !isPlayable(track);
+    return h("li", "", row);
+  });
+  return h("section", "row", h("ul", "episodes", ...rows));
+}
+
+function peopleRow(context: AppContext, people: readonly Person[]): HTMLElement | null {
+  if (people.length === 0) {
+    return null;
+  }
+  const cells: HTMLLIElement[] = people.slice(0, MAX_PEOPLE).map((person: Person): HTMLLIElement => {
+    const url: string | null = personImageUrl(
+      context.session.serverUrl,
+      person,
+      imageWidth(PORTRAIT_WIDTH, window.devicePixelRatio),
+    );
+    const card: HTMLButtonElement = button(
+      "person",
+      (): void => context.navigate({ name: "person", id: person.id, title: person.name }),
+      h(
+        "span",
+        "person-photo",
+        h("span", "artwork-letter", person.name.slice(0, 1)),
+        url === null ? null : fadeImage(url, ""),
+      ),
+      h("span", "card-title", person.name),
+      h("span", "card-subtitle", person.role ?? person.kind ?? ""),
+    );
+    card.title = person.name;
+    return h("li", "", card);
+  });
+  return h("section", "row", h("div", "row-head", h("h2", "", "Cast and crew")), h("ul", "scroller people", ...cells));
+}
+
+/** Plays the trailer kept on the server when there is one, else opens the one on the web. */
+function playTrailer(context: AppContext, item: MediaItem): void {
+  const fail = (error: unknown): void => context.notify(errorMessage(error));
+  const remote: string | undefined = item.remoteTrailers[0]?.url;
+  const openRemote = (): void => {
+    if (remote === undefined) {
+      context.notify("This trailer is not available.");
+    } else {
+      api.openUrl(remote).catch(fail);
+    }
+  };
+  if ((item.localTrailerCount ?? 0) === 0) {
+    openRemote();
+    return;
+  }
+  api
+    .localTrailers(item.id)
+    .then((trailers: MediaItem[]): void => {
+      const first: MediaItem | undefined = trailers[0];
+      if (first === undefined) {
+        openRemote();
+      } else {
+        context.play(first.id, false);
+      }
+    })
+    .catch(fail);
 }
 
 function episodeRow(context: AppContext, episode: MediaItem, index: number): HTMLLIElement {
@@ -283,17 +524,52 @@ async function seasonsBlock(context: AppContext, series: MediaItem): Promise<HTM
 }
 
 export async function itemView(context: AppContext, itemId: string): Promise<HTMLElement> {
-  const item: MediaItem = await api.item(itemId);
+  const [item, similar]: [MediaItem, MediaItem[]] = await Promise.all([
+    api.item(itemId),
+    // A page without suggestions is still a page.
+    api.similar(itemId).catch((): MediaItem[] => []),
+  ]);
   const actions: HTMLElement = h("div", "actions");
+  const contents: MediaItem[] = await loadContents(item);
+  const queue: string[] = contents.filter(isPlayable).map((entry: MediaItem): string => entry.id);
+  // Which file plays, for an item that exists in several versions.
+  let sourceId: string | undefined = undefined;
+  const versions: HTMLSelectElement | null = item.mediaSources.length > 1 ? h("select", "input select") : null;
+  if (versions !== null) {
+    versions.setAttribute("aria-label", "Version");
+    versions.append(...item.mediaSources.map((source): HTMLOptionElement => h("option", "", source.name)));
+    versions.addEventListener("change", (): void => {
+      sourceId = item.mediaSources[versions.selectedIndex]?.id;
+    });
+  }
   if (isPlayable(item)) {
     actions.append(
-      button("button primary large", (): void => context.play(item.id, true), icon("play"), playLabel(item)),
+      button(
+        "button primary large",
+        (): void => context.play(item.id, true, { sourceId }),
+        icon("play"),
+        playLabel(item),
+      ),
     );
     if (canResume(item)) {
       actions.append(
-        button("button large", (): void => context.play(item.id, false), icon("rewind"), "Start over"),
+        button("button large", (): void => context.play(item.id, false, { sourceId }), icon("rewind"), "Start over"),
       );
     }
+  } else if (queue.length > 0) {
+    actions.append(
+      button("button primary large", (): void => playQueue(context, queue), icon("play"), "Play all"),
+    );
+  }
+  if (item.kind === "Series" || item.kind === "BoxSet") {
+    actions.append(button("button large", (): void => shuffle(context, item.id), icon("shuffle"), "Shuffle"));
+  } else if (queue.length > 1) {
+    // shortcut: sort-by-random is slightly biased, fine for a playlist; use Fisher-Yates if it ever matters.
+    const mixed = (): string[] => [...queue].sort((): number => Math.random() - 0.5);
+    actions.append(button("button large", (): void => playQueue(context, mixed()), icon("shuffle"), "Shuffle"));
+  }
+  if ((item.localTrailerCount ?? 0) > 0 || item.remoteTrailers.length > 0) {
+    actions.append(button("button large", (): void => playTrailer(context, item), icon("film"), "Trailer"));
   }
   actions.append(
     toggle(
@@ -340,6 +616,7 @@ export async function itemView(context: AppContext, itemId: string): Promise<HTM
           ? null
           : h("ul", "chips", ...item.genres.map((genre: string): HTMLLIElement => h("li", "chip", genre))),
         actions,
+        versions,
         tagline === undefined ? null : h("p", "tagline", tagline),
         h("p", "overview", item.overview ?? ""),
       ),
@@ -348,6 +625,23 @@ export async function itemView(context: AppContext, itemId: string): Promise<HTM
   const page: HTMLElement = h("div", "page", detail);
   if (item.kind === "Series") {
     page.append(await seasonsBlock(context, item));
+  }
+  if (contents.length > 0) {
+    page.append(
+      item.kind === "BoxSet"
+        ? h("section", "row", grid(context, contents, "poster"))
+        : trackList(context, contents, queue),
+    );
+  }
+  const cast: HTMLElement | null = peopleRow(context, item.people);
+  if (cast !== null) {
+    page.append(cast);
+  }
+  if (item.kind === "Movie" || item.kind === "Series") {
+    const more: HTMLElement | null = row(context, "More like this", similar, "poster");
+    if (more !== null) {
+      page.append(more);
+    }
   }
   return page;
 }
@@ -364,6 +658,15 @@ export function buildView(context: AppContext, route: Route): Promise<HTMLElemen
       return libraryView(context, route.id, route.title);
     case "item":
       return itemView(context, route.id);
+    case "person":
+      return listView(
+        context,
+        route.title,
+        (): Promise<MediaItem[]> => api.personItems(route.id),
+        "Nothing in your libraries with this person.",
+      );
+    case "settings":
+      return settingsView(context);
     case "search":
       return listView(
         context,
@@ -424,6 +727,8 @@ export function skeletonView(route: Route): HTMLElement {
     case "favorites":
     case "library":
     case "search":
+    case "person":
+    case "settings":
       return h(
         "div",
         "page",

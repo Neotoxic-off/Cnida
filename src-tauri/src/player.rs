@@ -23,8 +23,19 @@ pub struct Track {
     pub kind: TrackKind,
     /// Human-readable description.
     pub label: String,
+    /// Language code from the file, when it has one.
+    pub lang: Option<String>,
     /// Whether the track is the active one of its kind.
     pub selected: bool,
+}
+
+/// A named point in the playing file.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Chapter {
+    /// Name of the chapter; may be empty.
+    pub title: String,
+    /// Where it starts, in seconds.
+    pub time: f64,
 }
 
 /// What the UI needs to draw the player controls.
@@ -45,6 +56,16 @@ pub struct PlayerState {
     pub volume: f64,
     /// Whether sound is muted.
     pub muted: bool,
+    /// Playback speed; 1 is normal.
+    pub speed: f64,
+    /// Subtitle size; 1 is normal.
+    pub sub_scale: f64,
+    /// Subtitle delay in seconds; positive shows them later.
+    pub sub_delay: f64,
+    /// Vertical subtitle position, 0 (top) to 100 (bottom).
+    pub sub_pos: f64,
+    /// Chapters of the file, in order.
+    pub chapters: Vec<Chapter>,
     /// Whether the end of the file was reached.
     pub ended: bool,
     /// Whether the player has nothing loaded.
@@ -71,6 +92,26 @@ pub enum PlayerAction {
     },
     /// Mute or unmute.
     ToggleMute,
+    /// Change the playback speed.
+    SetSpeed {
+        /// Target speed; 1 is normal.
+        speed: f64,
+    },
+    /// Change the subtitle size.
+    SetSubScale {
+        /// Target size; 1 is normal.
+        scale: f64,
+    },
+    /// Shift the subtitles in time.
+    SetSubDelay {
+        /// Target delay in seconds.
+        seconds: f64,
+    },
+    /// Move the subtitles up or down.
+    SetSubPos {
+        /// Target position, 0 (top) to 100 (bottom).
+        position: f64,
+    },
     /// Switch the audio track.
     SelectAudio {
         /// Track id.
@@ -164,6 +205,8 @@ impl Player {
         self.mpv
             .set_property("start", format!("{:.3}", plan.start_seconds).as_str())?;
         self.mpv.set_property("pause", false)?;
+        // A speed chosen for the previous file does not carry over.
+        self.mpv.set_property("speed", 1.0)?;
         self.mpv.command("loadfile", &[&plan.stream_url])
     }
 
@@ -196,6 +239,17 @@ impl Player {
                 let muted: bool = self.mpv.get_property("mute")?;
                 self.mpv.set_property("mute", !muted)
             }
+            PlayerAction::SetSpeed { speed } => self.mpv.set_property("speed", clamp_speed(speed)),
+            PlayerAction::SetSubScale { scale } => self
+                .mpv
+                .set_property("sub-scale", clamp_setting(scale, 0.5, 3.0, 1.0)),
+            PlayerAction::SetSubDelay { seconds } => self
+                .mpv
+                .set_property("sub-delay", clamp_setting(seconds, -60.0, 60.0, 0.0)),
+            PlayerAction::SetSubPos { position } => self.mpv.set_property(
+                "sub-pos",
+                clamp_setting(position, 0.0, 100.0, 100.0).round() as i64,
+            ),
             PlayerAction::SelectAudio { id } => self.mpv.set_property("aid", id),
             PlayerAction::SelectSubtitle { id: Some(id) } => self.mpv.set_property("sid", id),
             PlayerAction::SelectSubtitle { id: None } => self.mpv.set_property("sid", "no"),
@@ -226,10 +280,35 @@ impl Player {
             buffering: self.flag("paused-for-cache") || self.flag("seeking"),
             volume: self.number("volume"),
             muted: self.flag("mute"),
+            speed: self.number("speed"),
+            sub_scale: self.number("sub-scale"),
+            sub_delay: self.number("sub-delay"),
+            sub_pos: self.number("sub-pos"),
+            chapters: self.chapters(),
             ended: self.flag("eof-reached"),
             idle: self.flag("idle-active"),
             tracks: self.tracks(),
         }
+    }
+
+    fn chapters(&self) -> Vec<Chapter> {
+        let count: i64 = self.mpv.get_property("chapter-list/count").unwrap_or(0);
+        (0..count)
+            .filter_map(|index: i64| -> Option<Chapter> {
+                let time: f64 = self
+                    .mpv
+                    .get_property(&format!("chapter-list/{index}/time"))
+                    .ok()?;
+                let title: Option<String> = self
+                    .mpv
+                    .get_property(&format!("chapter-list/{index}/title"))
+                    .ok();
+                Some(Chapter {
+                    title: title.unwrap_or_default(),
+                    time,
+                })
+            })
+            .collect()
     }
 
     fn tracks(&self) -> Vec<Track> {
@@ -251,6 +330,7 @@ impl Player {
                         self.track_text(index, "lang").as_deref(),
                         self.track_text(index, "codec").as_deref(),
                     ),
+                    lang: self.track_text(index, "lang"),
                     selected: self.flag(&track_field(index, "selected")),
                 })
             })
@@ -267,6 +347,24 @@ impl Player {
 
     fn flag(&self, name: &str) -> bool {
         self.mpv.get_property(name).unwrap_or(false)
+    }
+}
+
+/// Keeps a requested subtitle setting inside `low` to `high`; nonsense becomes `fallback`.
+pub fn clamp_setting(value: f64, low: f64, high: f64, fallback: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(low, high)
+    } else {
+        fallback
+    }
+}
+
+/// Keeps a requested playback speed inside 0.25 to 3 times.
+pub fn clamp_speed(speed: f64) -> f64 {
+    if speed.is_finite() {
+        speed.clamp(0.25, 3.0)
+    } else {
+        1.0
     }
 }
 
@@ -292,6 +390,11 @@ mod tests {
         assert_eq!(clamp_volume(250.0), 100.0);
         assert_eq!(clamp_volume(-1.0), 0.0);
         assert_eq!(clamp_volume(f64::NAN), 100.0);
+        assert_eq!(clamp_speed(10.0), 3.0);
+        assert_eq!(clamp_speed(0.0), 0.25);
+        assert_eq!(clamp_speed(f64::NAN), 1.0);
+        assert_eq!(clamp_setting(9.0, 0.5, 3.0, 1.0), 3.0);
+        assert_eq!(clamp_setting(f64::INFINITY, -60.0, 60.0, 0.0), 0.0);
     }
 
     fn parse(json: &str) -> PlayerAction {
@@ -316,6 +419,10 @@ mod tests {
             parse(r#"{"type":"selectAudio","id":2}"#),
             PlayerAction::SelectAudio { id: 2 }
         );
+assert_eq!(
+            parse(r#"{"type":"setSpeed","speed":1.5}"#),
+            PlayerAction::SetSpeed { speed: 1.5 }
+        );
         assert!(serde_json::from_str::<PlayerAction>(r#"{"type":"quit"}"#).is_err());
     }
 
@@ -329,12 +436,18 @@ mod tests {
             buffering: false,
             volume: 80.0,
             muted: false,
+            speed: 1.0,
+            sub_scale: 1.0,
+            sub_delay: 0.0,
+            sub_pos: 100.0,
+            chapters: Vec::new(),
             ended: false,
             idle: false,
             tracks: vec![Track {
                 id: 1,
                 kind: TrackKind::Subtitle,
                 label: "eng".to_owned(),
+                lang: Some("eng".to_owned()),
                 selected: true,
             }],
         };

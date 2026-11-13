@@ -11,8 +11,10 @@ use serde_json::{json, Value};
 
 use crate::error::ApiError;
 use crate::models::{
-    seconds_to_ticks, ticks_to_seconds, AuthResponse, ExternalSubtitle, ItemsPage, MediaItem,
-    MediaSource, PlaybackInfo, PlaybackPlan, PublicInfo, SessionInfo, UserData, WatchStats,
+    seconds_to_ticks, ticks_to_seconds, AuthResponse, ExternalSubtitle, ItemKind, ItemsPage,
+    LibraryFilters, LibraryQuery, LibrarySort, MediaItem, MediaSource, PlaybackInfo, PlaybackPlan,
+    PublicInfo, QuickConnect, QuickConnectState, Segment, SegmentKind, SegmentsPage, SessionInfo,
+    UserData, WatchStats,
 };
 
 const CLIENT_NAME: &str = "Gellyfin";
@@ -20,8 +22,10 @@ const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The per-user routes this client calls (`/UserViews`, `/UserItems/...`) appeared in 10.9.
 const MIN_SERVER_VERSION: (u32, u32) = (10, 9);
 /// Item types shown in libraries, search and favorites.
-const BROWSABLE_TYPES: &str = "Movie,Series,Video";
-const SEARCHABLE_TYPES: &str = "Movie,Series,Episode,Video";
+const BROWSABLE_TYPES: &str = "Movie,Series,Video,BoxSet,Playlist,MusicAlbum";
+const SEARCHABLE_TYPES: &str = "Movie,Series,Episode,Video,BoxSet,MusicAlbum,Audio";
+/// What can be queued for playback.
+const PLAYABLE_TYPES: &str = "Movie,Episode,Video,Audio";
 
 /// Identifies this installation to the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +115,42 @@ impl Server {
             .header(AUTHORIZATION, self.device.authorization(None))
             .json(&json!({ "Username": user_name, "Pw": password }));
         let auth: AuthResponse = read_json(request).await?;
+        self.session(auth)
+    }
+
+    /// Starts a Quick Connect sign-in: the user approves the returned code on a device
+    /// that is already signed in.
+    pub async fn quick_connect_start(&self) -> Result<QuickConnect, ApiError> {
+        let request: RequestBuilder = self
+            .http
+            .post(format!("{}/QuickConnect/Initiate", self.base))
+            .header(AUTHORIZATION, self.device.authorization(None));
+        read_json(request).await
+    }
+
+    /// Finishes a Quick Connect sign-in. `None` while the code is not approved yet.
+    pub async fn quick_connect_finish(
+        &self,
+        pending: &QuickConnect,
+    ) -> Result<Option<Session>, ApiError> {
+        let check: RequestBuilder = self
+            .http
+            .get(format!("{}/QuickConnect/Connect", self.base))
+            .query(&[("secret", &pending.secret)]);
+        let state: QuickConnectState = read_json(check).await?;
+        if !state.authenticated {
+            return Ok(None);
+        }
+        let request: RequestBuilder = self
+            .http
+            .post(format!("{}/Users/AuthenticateWithQuickConnect", self.base))
+            .header(AUTHORIZATION, self.device.authorization(None))
+            .json(&json!({ "Secret": pending.secret }));
+        let auth: AuthResponse = read_json(request).await?;
+        self.session(auth).map(Some)
+    }
+
+    fn session(&self, auth: AuthResponse) -> Result<Session, ApiError> {
         check_id(&auth.user.id)?;
         Ok(Session {
             http: self.http.clone(),
@@ -212,31 +252,121 @@ impl Session {
         Ok(page.items)
     }
 
-    /// One page of the movies and shows of a library, sorted by name.
+    /// One page of what a library holds, ordered and narrowed down by `query`.
     pub async fn library_items(
         &self,
         library_id: &str,
+        query: &LibraryQuery,
         start_index: u32,
         limit: u32,
     ) -> Result<ItemsPage, ApiError> {
         let start_index: String = start_index.to_string();
         let limit: String = limit.to_string();
-        let query: [(&str, &str); 7] = [
+        let year: Option<String> = query.year.map(|year: i32| -> String { year.to_string() });
+        let min_rating: Option<String> = query
+            .min_rating
+            .map(|rating: f32| -> String { rating.to_string() });
+        // The name breaks ties, so the order is stable from one page to the next.
+        let (sort_by, sort_order): (&str, &str) = match query.sort {
+            LibrarySort::Name => ("SortName", "Ascending"),
+            LibrarySort::Added => ("DateCreated,SortName", "Descending"),
+            LibrarySort::Released => ("PremiereDate,SortName", "Descending"),
+            LibrarySort::Rating => ("CommunityRating,SortName", "Descending"),
+        };
+        let mut params: Vec<(&str, &str)> = vec![
             ("parentId", check_id(library_id)?),
             ("recursive", "true"),
             ("includeItemTypes", BROWSABLE_TYPES),
-            ("sortBy", "SortName"),
-            ("sortOrder", "Ascending"),
+            ("sortBy", sort_by),
+            ("sortOrder", sort_order),
             ("startIndex", &start_index),
             ("limit", &limit),
         ];
-        self.get("/Items", &query).await
+        if query.unwatched {
+            params.push(("filters", "IsUnplayed"));
+        }
+        if let Some(genre) = &query.genre {
+            params.push(("genres", genre));
+        }
+        if let Some(year) = &year {
+            params.push(("years", year));
+        }
+        if let Some(min_rating) = &min_rating {
+            params.push(("minCommunityRating", min_rating));
+        }
+        self.get("/Items", &params).await
+    }
+
+    /// The genres and years a library can be filtered by.
+    pub async fn library_filters(&self, library_id: &str) -> Result<LibraryFilters, ApiError> {
+        let query: [(&str, &str); 2] = [
+            ("parentId", check_id(library_id)?),
+            ("includeItemTypes", BROWSABLE_TYPES),
+        ];
+        self.get("/Items/Filters", &query).await
+    }
+
+    /// What a collection or an album contains, in order.
+    pub async fn children(&self, parent_id: &str) -> Result<Vec<MediaItem>, ApiError> {
+        let query: [(&str, &str); 3] = [
+            ("parentId", check_id(parent_id)?),
+            ("sortBy", "ParentIndexNumber,IndexNumber,SortName"),
+            ("fields", "Overview"),
+        ];
+        let page: ItemsPage = self.get("/Items", &query).await?;
+        Ok(page.items)
+    }
+
+    /// The entries of a playlist, in order.
+    pub async fn playlist_items(&self, playlist_id: &str) -> Result<Vec<MediaItem>, ApiError> {
+        let path: String = format!("/Playlists/{}/Items", check_id(playlist_id)?);
+        let page: ItemsPage = self.get(&path, &[("fields", "Overview")]).await?;
+        Ok(page.items)
+    }
+
+    /// Up to 50 playable items found under a library, a show or a collection, shuffled.
+    pub async fn shuffled(&self, parent_id: &str) -> Result<Vec<MediaItem>, ApiError> {
+        let query: [(&str, &str); 5] = [
+            ("parentId", check_id(parent_id)?),
+            ("recursive", "true"),
+            ("includeItemTypes", PLAYABLE_TYPES),
+            ("sortBy", "Random"),
+            ("limit", "50"),
+        ];
+        let page: ItemsPage = self.get("/Items", &query).await?;
+        Ok(page.items)
+    }
+
+    /// Movies and shows a person worked on, newest first.
+    pub async fn person_items(&self, person_id: &str) -> Result<Vec<MediaItem>, ApiError> {
+        let query: [(&str, &str); 5] = [
+            ("personIds", check_id(person_id)?),
+            ("recursive", "true"),
+            ("includeItemTypes", "Movie,Series"),
+            ("sortBy", "PremiereDate,SortName"),
+            ("sortOrder", "Descending"),
+        ];
+        let page: ItemsPage = self.get("/Items", &query).await?;
+        Ok(page.items)
+    }
+
+    /// The trailers stored on the server for an item.
+    pub async fn local_trailers(&self, item_id: &str) -> Result<Vec<MediaItem>, ApiError> {
+        let path: String = format!("/Items/{}/LocalTrailers", check_id(item_id)?);
+        self.get(&path, &[]).await
     }
 
     /// One item with all its details.
     pub async fn item(&self, item_id: &str) -> Result<MediaItem, ApiError> {
         let path: String = format!("/Items/{}", check_id(item_id)?);
         self.get(&path, &[]).await
+    }
+
+    /// Movies or shows that resemble an item.
+    pub async fn similar(&self, item_id: &str) -> Result<Vec<MediaItem>, ApiError> {
+        let path: String = format!("/Items/{}/Similar", check_id(item_id)?);
+        let page: ItemsPage = self.get(&path, &[("limit", "12")]).await?;
+        Ok(page.items)
     }
 
     /// The seasons of a show.
@@ -332,23 +462,70 @@ impl Session {
         read_json(self.request(toggle_method(played), &path)).await
     }
 
+    /// The episodes right before and after `item` in its show. Best effort: playback must
+    /// not fail because the neighbours are unknown.
+    async fn neighbours(&self, item: &MediaItem) -> (Option<String>, Option<String>) {
+        let series_id: Option<&str> = item
+            .series_id
+            .as_deref()
+            .and_then(|id: &str| -> Option<&str> { check_id(id).ok() });
+        let (ItemKind::Episode, Some(series_id)) = (item.kind, series_id) else {
+            return (None, None);
+        };
+        let path: String = format!("/Shows/{series_id}/Episodes");
+        let query: [(&str, &str); 2] = [("adjacentTo", item.id.as_str()), ("limit", "3")];
+        let page: Result<ItemsPage, ApiError> = self.get(&path, &query).await;
+        let episodes: Vec<MediaItem> = page.map(|page| page.items).unwrap_or_default();
+        let id_at = |index: usize| -> Option<String> {
+            episodes.get(index).map(|episode| episode.id.clone())
+        };
+        match episodes.iter().position(|episode| episode.id == item.id) {
+            Some(index) => (index.checked_sub(1).and_then(id_at), id_at(index + 1)),
+            None => (None, None),
+        }
+    }
+
+    /// Intro and credits of an item. Best effort: servers before 10.10 know none.
+    async fn segments(&self, item_id: &str) -> Vec<Segment> {
+        let path: String = format!("/MediaSegments/{item_id}");
+        let query: [(&str, &str); 2] = [
+            ("includeSegmentTypes", "Intro"),
+            ("includeSegmentTypes", "Outro"),
+        ];
+        let page: Result<SegmentsPage, ApiError> = self.get(&path, &query).await;
+        page.unwrap_or_default()
+            .items
+            .into_iter()
+            .filter(|raw| raw.kind != SegmentKind::Other && raw.end_ticks > raw.start_ticks)
+            .map(|raw| Segment {
+                kind: raw.kind,
+                start: ticks_to_seconds(raw.start_ticks),
+                end: ticks_to_seconds(raw.end_ticks),
+            })
+            .collect()
+    }
+
     /// Prepares direct playback of an item. With `resume`, playback starts where the user
-    /// stopped; otherwise at the beginning.
+    /// stopped; otherwise at the beginning. `media_source_id` picks one version of an item
+    /// that has several; without it the first one plays.
     pub async fn playback_plan(
         &self,
         item_id: &str,
         resume: bool,
+        media_source_id: Option<&str>,
     ) -> Result<PlaybackPlan, ApiError> {
         let item: MediaItem = self.item(item_id).await?;
         let path: String = format!("/Items/{}/PlaybackInfo", item.id);
         let request: RequestBuilder = self.request(Method::POST, &path).json(&json!({}));
         let info: PlaybackInfo = read_json(request).await?;
-        let source: MediaSource = info
-            .media_sources
-            .into_iter()
-            .next()
-            .ok_or(ApiError::NotPlayable)?;
+        let mut sources = info.media_sources.into_iter();
+        let source: MediaSource = match media_source_id {
+            Some(wanted) => sources.find(|source| source.id == wanted),
+            None => sources.next(),
+        }
+        .ok_or(ApiError::NotPlayable)?;
         check_id(&source.id)?;
+        let audio_only: bool = item.kind == ItemKind::Audio;
 
         let external_subtitles: Vec<ExternalSubtitle> = source
             .media_streams
@@ -386,7 +563,10 @@ impl Session {
             (Some(series), Some(season), Some(episode)) => {
                 format!("{series} · S{season}:E{episode} · {}", item.name)
             }
-            _ => item.name.clone(),
+            _ => match &item.album_artist {
+                Some(artist) if audio_only => format!("{artist} · {}", item.name),
+                _ => item.name.clone(),
+            },
         };
         let episode_code: Option<String> = match (item.parent_index_number, item.index_number) {
             (Some(season), Some(episode)) => Some(format!("S{season}:E{episode} · {}", item.name)),
@@ -414,12 +594,24 @@ impl Session {
                 self.base
             )
         });
+        let (previous_id, next_id): (Option<String>, Option<String>) =
+            self.neighbours(&item).await;
+        let segments: Vec<Segment> = if audio_only {
+            Vec::new()
+        } else {
+            self.segments(&item.id).await
+        };
+        let route: &str = if audio_only { "Audio" } else { "Videos" };
         Ok(PlaybackPlan {
             headline,
             detail,
             poster_url,
+            previous_id,
+            next_id,
+            segments,
+            audio_only,
             stream_url: format!(
-                "{}/Videos/{}/stream?static=true&mediaSourceId={}",
+                "{}/{route}/{}/stream?static=true&mediaSourceId={}",
                 self.base, item.id, source.id
             ),
             item_id: item.id,

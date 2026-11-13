@@ -236,7 +236,9 @@ fn worker(app_id: &str, updates: Receiver<Option<Activity>>) {
                 }
                 Ok(_) => eprintln!(
                     "gellyfin: Discord presence sent ({})",
-                    command["args"]["activity"]["details"]
+                    command
+                        .pointer("/args/activity/details")
+                        .unwrap_or(&Value::Null)
                 ),
                 Err(error) => {
                     eprintln!("gellyfin: lost the connection to Discord: {error}");

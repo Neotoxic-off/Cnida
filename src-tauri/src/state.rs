@@ -1,8 +1,9 @@
 //! Shared application state.
 
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
+use gellyfin_core::models::QuickConnect;
 use gellyfin_core::{Device, Server, Session};
 use tauri::async_runtime::JoinHandle;
 use tokio::sync::{Mutex, RwLock};
@@ -71,6 +72,10 @@ pub struct AppState {
     pub watched_hours: AtomicU64,
     /// The playback in progress. Its lock also serializes starting and stopping.
     pub playback: Mutex<Option<ActivePlayback>>,
+    /// A Quick Connect sign-in waiting for the user to approve it.
+    pub quick_connect: Mutex<Option<QuickConnect>>,
+    /// Whether what is playing is shown on Discord.
+    pub discord_enabled: AtomicBool,
 }
 
 #[cfg(test)]

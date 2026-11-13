@@ -7,7 +7,28 @@ export type ItemKind =
   | "Episode"
   | "Video"
   | "CollectionFolder"
+  | "BoxSet"
+  | "Playlist"
+  | "MusicAlbum"
+  | "Audio"
   | "Other";
+
+export interface Person {
+  readonly id: string;
+  readonly name: string;
+  readonly role: string | null;
+  readonly kind: string | null;
+  readonly primaryImageTag: string | null;
+}
+
+export interface SourceInfo {
+  readonly id: string;
+  readonly name: string;
+}
+
+export interface Trailer {
+  readonly url: string;
+}
 
 export interface UserData {
   readonly playbackPositionTicks: number;
@@ -36,6 +57,11 @@ export interface MediaItem {
   readonly genres: readonly string[];
   readonly taglines: readonly string[];
   readonly userData: UserData;
+  readonly people: readonly Person[];
+  readonly mediaSources: readonly SourceInfo[];
+  readonly remoteTrailers: readonly Trailer[];
+  readonly localTrailerCount: number | null;
+  readonly albumArtist: string | null;
 }
 
 export interface ItemsPage {
@@ -71,7 +97,46 @@ export interface Track {
   readonly id: number;
   readonly kind: TrackKind;
   readonly label: string;
+  readonly lang: string | null;
   readonly selected: boolean;
+}
+
+export interface Chapter {
+  readonly title: string;
+  readonly time: number;
+}
+
+export interface Segment {
+  readonly kind: "intro" | "outro" | "other";
+  readonly start: number;
+  readonly end: number;
+}
+
+/** What the player knows about the playback that just started. */
+export interface NowPlaying {
+  readonly itemId: string;
+  readonly previousId: string | null;
+  readonly nextId: string | null;
+  readonly segments: readonly Segment[];
+  readonly audioOnly: boolean;
+  readonly posterUrl: string | null;
+}
+
+export interface AccountInfo {
+  readonly serverName: string;
+  readonly userName: string;
+}
+
+export interface LibraryFilters {
+  readonly genres: readonly string[];
+  readonly years: readonly number[];
+}
+
+export interface PlayOptions {
+  /** The list the item is part of: playback goes on with what follows it. */
+  readonly queue?: readonly string[] | undefined;
+  /** Which version of the item to play, when it has several. */
+  readonly sourceId?: string | undefined;
 }
 
 export interface PlayerState {
@@ -82,6 +147,11 @@ export interface PlayerState {
   readonly buffering: boolean;
   readonly volume: number;
   readonly muted: boolean;
+  readonly speed: number;
+  readonly subScale: number;
+  readonly subDelay: number;
+  readonly subPos: number;
+  readonly chapters: readonly Chapter[];
   readonly ended: boolean;
   readonly idle: boolean;
   readonly tracks: readonly Track[];
@@ -92,12 +162,18 @@ export type PlayerAction =
   | { readonly type: "seek"; readonly seconds: number }
   | { readonly type: "setVolume"; readonly volume: number }
   | { readonly type: "toggleMute" }
+  | { readonly type: "setSpeed"; readonly speed: number }
+  | { readonly type: "setSubScale"; readonly scale: number }
+  | { readonly type: "setSubDelay"; readonly seconds: number }
+  | { readonly type: "setSubPos"; readonly position: number }
   | { readonly type: "selectAudio"; readonly id: number }
   | { readonly type: "selectSubtitle"; readonly id: number | null };
 
 export interface PlaybackClosed {
   readonly itemId: string;
   readonly error: string | null;
+  /** Whether the file played to its end, as opposed to being stopped. */
+  readonly ended: boolean;
 }
 
 export type Route =
@@ -106,7 +182,20 @@ export type Route =
   | { readonly name: "stats" }
   | { readonly name: "library"; readonly id: string; readonly title: string }
   | { readonly name: "item"; readonly id: string }
-  | { readonly name: "search"; readonly term: string };
+  | { readonly name: "search"; readonly term: string }
+  | { readonly name: "person"; readonly id: string; readonly title: string }
+  | { readonly name: "settings" };
+
+export type LibrarySort = "name" | "added" | "released" | "rating";
+
+/** How a library page is ordered and filtered. */
+export interface LibraryQuery {
+  readonly sort: LibrarySort;
+  readonly unwatched: boolean;
+  readonly genre: string | null;
+  readonly year: number | null;
+  readonly minRating: number | null;
+}
 
 export type WindowAction = "minimize" | "toggleMaximize" | "close";
 
@@ -122,7 +211,11 @@ export interface Spotlight {
 export interface AppContext {
   readonly session: SessionInfo;
   navigate(route: Route): void;
-  play(itemId: string, resume: boolean): void;
+  play(itemId: string, resume: boolean, options?: PlayOptions): void;
+  /** Shows the sign-in page to add an account next to the current one. */
+  addAccount(): void;
+  /** Switches to the saved account at `index` of the account list. */
+  switchAccount(index: number): void;
   notify(message: string): void;
   /** Watch state changed: pages kept for instant back navigation are stale. */
   invalidate(): void;

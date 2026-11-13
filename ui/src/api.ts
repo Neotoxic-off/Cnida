@@ -1,7 +1,11 @@
 // Typed bridge to the Rust commands in src-tauri/src/commands.rs.
 
 import type {
+  AccountInfo,
   ItemsPage,
+  LibraryFilters,
+  LibraryQuery,
+  NowPlaying,
   MediaItem,
   PlaybackClosed,
   PlayerAction,
@@ -47,20 +51,75 @@ export function restoreSession(): Promise<SessionInfo | null> {
   return invoke<SessionInfo | null>("restore_session");
 }
 
-export function logout(): Promise<void> {
-  return invoke<void>("logout");
+/** Signs out; resolves with the saved account that takes over, if there is one. */
+export function logout(): Promise<SessionInfo | null> {
+  return invoke<SessionInfo | null>("logout");
+}
+
+/** Asks the connected server for a Quick Connect code. */
+export function quickConnectStart(): Promise<string> {
+  return invoke<string>("quick_connect_start");
+}
+
+/** `null` until the Quick Connect code was approved on another device. */
+export function quickConnectPoll(): Promise<SessionInfo | null> {
+  return invoke<SessionInfo | null>("quick_connect_poll");
+}
+
+export function accounts(): Promise<AccountInfo[]> {
+  return invoke<AccountInfo[]>("accounts");
+}
+
+export function switchAccount(index: number): Promise<SessionInfo> {
+  return invoke<SessionInfo>("switch_account", { index });
+}
+
+export function setDiscordEnabled(enabled: boolean): Promise<void> {
+  return invoke<void>("set_discord_enabled", { enabled });
+}
+
+export function openUrl(url: string): Promise<void> {
+  return invoke<void>("open_url", { url });
 }
 
 export function views(): Promise<MediaItem[]> {
   return invoke<MediaItem[]>("views");
 }
 
-export function libraryItems(libraryId: string, startIndex: number): Promise<ItemsPage> {
-  return invoke<ItemsPage>("library_items", { libraryId, startIndex });
+export function libraryItems(libraryId: string, query: LibraryQuery, startIndex: number): Promise<ItemsPage> {
+  return invoke<ItemsPage>("library_items", { libraryId, query, startIndex });
+}
+
+export function libraryFilters(libraryId: string): Promise<LibraryFilters> {
+  return invoke<LibraryFilters>("library_filters", { libraryId });
+}
+
+export function children(parentId: string): Promise<MediaItem[]> {
+  return invoke<MediaItem[]>("children", { parentId });
+}
+
+export function playlistItems(playlistId: string): Promise<MediaItem[]> {
+  return invoke<MediaItem[]>("playlist_items", { playlistId });
+}
+
+export function shuffled(parentId: string): Promise<MediaItem[]> {
+  return invoke<MediaItem[]>("shuffled", { parentId });
+}
+
+export function personItems(personId: string): Promise<MediaItem[]> {
+  return invoke<MediaItem[]>("person_items", { personId });
+}
+
+export function localTrailers(itemId: string): Promise<MediaItem[]> {
+  return invoke<MediaItem[]>("local_trailers", { itemId });
 }
 
 export function item(itemId: string): Promise<MediaItem> {
   return invoke<MediaItem>("item", { itemId });
+}
+
+export function similar(itemId: string): Promise<MediaItem[]> {
+  return invoke<MediaItem[]>("similar", { itemId });
 }
 
 export function seasons(seriesId: string): Promise<MediaItem[]> {
@@ -103,8 +162,8 @@ export function setPlayed(itemId: string, played: boolean): Promise<UserData> {
   return invoke<UserData>("set_played", { itemId, played });
 }
 
-export function play(itemId: string, resume: boolean): Promise<void> {
-  return invoke<void>("play", { itemId, resume });
+export function play(itemId: string, resume: boolean, mediaSourceId: string | null): Promise<NowPlaying> {
+  return invoke<NowPlaying>("play", { itemId, resume, mediaSourceId });
 }
 
 export function playerCommand(action: PlayerAction): Promise<void> {

@@ -38,7 +38,13 @@ export function artwork(
   shape: CardShape,
   layoutWidth: number = LAYOUT_WIDTH[shape],
 ): HTMLElement {
-  const frame: HTMLElement = h("span", `artwork ${shape}`, h("span", "artwork-letter", item.name.slice(0, 1)));
+  // Music comes with square covers.
+  const square: boolean = item.kind === "MusicAlbum" || item.kind === "Audio" || item.kind === "Playlist";
+  const frame: HTMLElement = h(
+    "span",
+    `artwork ${shape}${square ? " square" : ""}`,
+    h("span", "artwork-letter", item.name.slice(0, 1)),
+  );
   const width: number = imageWidth(layoutWidth, window.devicePixelRatio);
   const url: string | null = imageUrl(context.session.serverUrl, item, shape, width);
   if (url !== null) {

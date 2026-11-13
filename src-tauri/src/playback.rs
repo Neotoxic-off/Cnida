@@ -28,6 +28,8 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
 struct PlaybackClosed {
     item_id: String,
     error: Option<String>,
+    /// Whether the end of the file was reached, as opposed to being stopped.
+    ended: bool,
 }
 
 /// Decides whether the watch loop must end, and whether that is a failure.
@@ -74,7 +76,7 @@ pub async fn run(app: AppHandle, session: Session, plan: PlaybackPlan, stop: Arc
     let mut loaded: bool = false;
     let mut tick: u32 = 0;
     let mut shown: Option<Activity> = None;
-    let failed: bool = loop {
+    let (failed, ended): (bool, bool) = loop {
         tokio::time::sleep(TICK).await;
         tick += 1;
         let player_state: PlayerState = state.player.state(&plan.title);
@@ -86,13 +88,18 @@ pub async fn run(app: AppHandle, session: Session, plan: PlaybackPlan, stop: Arc
             }
             let watched_hours: u64 = state.watched_hours.load(Ordering::Relaxed);
             let current: Activity = activity(&plan, &player_state, unix_now(), watched_hours);
-            if current.differs_visibly_from(shown.as_ref()) {
+            if !state.discord_enabled.load(Ordering::Relaxed) {
+                // Turned off in the settings, possibly while playing.
+                if shown.take().is_some() {
+                    state.discord.set(None);
+                }
+            } else if current.differs_visibly_from(shown.as_ref()) {
                 state.discord.set(Some(current.clone()));
                 shown = Some(current);
             }
         }
         if let Some(failed) = outcome(&player_state, tick, loaded, stop.requested().is_some()) {
-            break failed;
+            break (failed, player_state.ended);
         }
         if tick.is_multiple_of(TICKS_PER_REPORT) {
             let paused: bool = player_state.paused;
@@ -110,6 +117,7 @@ pub async fn run(app: AppHandle, session: Session, plan: PlaybackPlan, stop: Arc
     let closed: PlaybackClosed = PlaybackClosed {
         item_id: plan.item_id,
         error: failed.then(|| "The player could not open this media.".to_owned()),
+        ended,
     };
     // A replaced playback must not close the player the UI already opened for its successor.
     if stop.requested() != Some(StopReason::Replaced) {
@@ -146,7 +154,8 @@ pub async fn stop(slot: &mut MutexGuard<'_, Option<ActivePlayback>>, reason: Sto
     }
 }
 
-async fn stop_active(state: &AppState) {
+/// Ends the playback in progress, if any.
+pub async fn stop_active(state: &AppState) {
     stop(&mut state.playback.lock().await, StopReason::Stopped).await;
 }
 
@@ -198,6 +207,11 @@ mod tests {
             buffering: false,
             volume: 100.0,
             muted: false,
+            speed: 1.0,
+            sub_scale: 1.0,
+            sub_delay: 0.0,
+            sub_pos: 100.0,
+            chapters: Vec::new(),
             ended,
             idle,
             tracks: Vec::new(),
@@ -239,6 +253,10 @@ mod tests {
             headline: "Lost".to_owned(),
             detail: Some("S1:E2 · Pilot".to_owned()),
             poster_url: None,
+            previous_id: None,
+            next_id: None,
+            segments: Vec::new(),
+            audio_only: false,
         };
         let mut state: PlayerState = player_state(false, false);
         state.position = 600.9;

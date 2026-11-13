@@ -60,6 +60,14 @@ pub enum ItemKind {
     Video,
     /// A library, as listed on the home screen.
     CollectionFolder,
+    /// A collection of movies or shows.
+    BoxSet,
+    /// A playlist.
+    Playlist,
+    /// A music album.
+    MusicAlbum,
+    /// One song.
+    Audio,
     /// Any type this client does not handle.
     #[default]
     #[serde(other)]
@@ -81,6 +89,44 @@ pub struct UserData {
     pub is_favorite: bool,
     /// How much was watched, 0 to 100.
     pub played_percentage: Option<f64>,
+}
+
+/// Someone credited on an item.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all(deserialize = "PascalCase", serialize = "camelCase"))]
+pub struct Person {
+    /// Server-side identifier.
+    pub id: String,
+    /// Display name.
+    #[serde(default)]
+    pub name: String,
+    /// The character played, for actors.
+    pub role: Option<String>,
+    /// What the person did: `Actor`, `Director`, ...
+    #[serde(rename(deserialize = "Type"))]
+    pub kind: Option<String>,
+    /// Tag of the portrait; exists only when there is one.
+    pub primary_image_tag: Option<String>,
+}
+
+/// One playable version of an item (a file).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all(deserialize = "PascalCase", serialize = "camelCase"))]
+pub struct SourceInfo {
+    /// Server-side identifier.
+    pub id: String,
+    /// Display name, such as `4K` or the file name.
+    #[serde(default)]
+    pub name: String,
+}
+
+/// A trailer hosted outside the server.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all(deserialize = "PascalCase", serialize = "camelCase"))]
+pub struct Trailer {
+    /// Web address of the trailer.
+    #[serde(default)]
+    pub url: String,
 }
 
 /// A library, movie, show, season or episode.
@@ -132,6 +178,95 @@ pub struct MediaItem {
     /// Per-user state.
     #[serde(default)]
     pub user_data: UserData,
+    /// Cast and crew; only on a fully loaded item.
+    #[serde(default)]
+    pub people: Vec<Person>,
+    /// Playable versions; only on a fully loaded item.
+    #[serde(default)]
+    pub media_sources: Vec<SourceInfo>,
+    /// Trailers on the web.
+    #[serde(default)]
+    pub remote_trailers: Vec<Trailer>,
+    /// Number of trailers stored on the server.
+    pub local_trailer_count: Option<i32>,
+    /// Artist of an album or a song.
+    pub album_artist: Option<String>,
+}
+
+/// How a library is ordered, as chosen in the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LibrarySort {
+    /// By name, A to Z.
+    #[default]
+    Name,
+    /// Most recently added first.
+    Added,
+    /// Most recently released first.
+    Released,
+    /// Best rated first.
+    Rating,
+}
+
+/// How a library page is ordered and narrowed down, as chosen in the UI.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LibraryQuery {
+    /// The order.
+    pub sort: LibrarySort,
+    /// Only what the user has not watched.
+    pub unwatched: bool,
+    /// Only this genre.
+    pub genre: Option<String>,
+    /// Only this release year.
+    pub year: Option<i32>,
+    /// Only items rated at least this much, 0 to 10.
+    pub min_rating: Option<f32>,
+}
+
+/// What a library can be filtered by.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(default, rename_all(deserialize = "PascalCase", serialize = "camelCase"))]
+pub struct LibraryFilters {
+    /// Genre names present in the library.
+    pub genres: Vec<String>,
+    /// Release years present in the library.
+    pub years: Vec<i32>,
+}
+
+/// What a marked part of a video is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all(serialize = "lowercase"))]
+pub enum SegmentKind {
+    /// The opening sequence.
+    Intro,
+    /// The end credits.
+    Outro,
+    /// Anything this client does not offer to skip.
+    #[serde(other)]
+    Other,
+}
+
+/// A part of a video the user may want to skip.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Segment {
+    /// Intro or credits.
+    pub kind: SegmentKind,
+    /// Where it starts, in seconds.
+    pub start: f64,
+    /// Where it ends, in seconds.
+    pub end: f64,
+}
+
+/// A Quick Connect sign-in waiting for approval. Deliberately not `Debug`: the secret
+/// is what the server trades for a token.
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct QuickConnect {
+    /// What this client presents to finish the sign-in.
+    pub secret: String,
+    /// The code the user types on a signed-in device.
+    pub code: String,
 }
 
 /// One page of a list of items.
@@ -281,6 +416,39 @@ pub struct PlaybackPlan {
     pub detail: Option<String>,
     /// URL of the poster, when the item has one.
     pub poster_url: Option<String>,
+    /// The episode before this one, when there is one.
+    pub previous_id: Option<String>,
+    /// The episode after this one, when there is one.
+    pub next_id: Option<String>,
+    /// Intro and credits, when the server knows them.
+    pub segments: Vec<Segment>,
+    /// Whether this is music: nothing to show but a cover.
+    pub audio_only: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct QuickConnectState {
+    #[serde(default)]
+    pub authenticated: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct RawSegment {
+    #[serde(rename = "Type")]
+    pub kind: SegmentKind,
+    #[serde(default)]
+    pub start_ticks: i64,
+    #[serde(default)]
+    pub end_ticks: i64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct SegmentsPage {
+    #[serde(default)]
+    pub items: Vec<RawSegment>,
 }
 
 #[derive(Debug, Deserialize)]

@@ -1,7 +1,9 @@
 //! The client against a fake Jellyfin server: every request shape and every error path.
 #![allow(clippy::unwrap_used)] // test helpers may panic: a failed setup is a failed test
 
-use gellyfin_core::models::{ItemKind, ItemsPage, MediaItem, PlaybackPlan, UserData};
+use gellyfin_core::models::{
+    ItemKind, ItemsPage, LibraryQuery, LibrarySort, MediaItem, PlaybackPlan, UserData,
+};
 use gellyfin_core::{ApiError, Device, PlaybackEvent, SavedSession, Server, Session};
 use serde_json::{json, Value};
 use wiremock::matchers::{body_json, body_partial_json, method, path, query_param};
@@ -168,15 +170,91 @@ async fn library_items_are_paged_and_filtered() {
         .and(query_param("userId", USER_ID))
         .and(query_param("parentId", "lib1"))
         .and(query_param("recursive", "true"))
-        .and(query_param("includeItemTypes", "Movie,Series,Video"))
+        .and(query_param("includeItemTypes", "Movie,Series,Video,BoxSet,Playlist,MusicAlbum"))
+        .and(query_param("sortBy", "DateCreated,SortName"))
+        .and(query_param("sortOrder", "Descending"))
+        .and(query_param("filters", "IsUnplayed"))
+        .and(query_param("genres", "Drama"))
+        .and(query_param("years", "1999"))
+        .and(query_param("minCommunityRating", "7"))
         .and(query_param("startIndex", "60"))
         .and(query_param("limit", "30"))
         .respond_with(ResponseTemplate::new(200).set_body_json(items(&["A", "B"])))
         .mount(&server)
         .await;
-    let page: ItemsPage = session.library_items("lib1", 60, 30).await.unwrap();
+    let query: LibraryQuery = LibraryQuery {
+        sort: LibrarySort::Added,
+        unwatched: true,
+        genre: Some("Drama".to_owned()),
+        year: Some(1999),
+        min_rating: Some(7.0),
+    };
+    let page: ItemsPage = session
+        .library_items("lib1", &query, 60, 30)
+        .await
+        .unwrap();
     assert_eq!(page.items.len(), 2);
     assert_eq!(page.total_record_count, 2);
+}
+
+#[tokio::test]
+async fn quick_connect_waits_for_approval_then_signs_in() {
+    let server: MockServer = fake_server("10.10.3").await;
+    Mock::given(method("POST"))
+        .and(path("/QuickConnect/Initiate"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "Secret": "s3", "Code": "123456" })),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/QuickConnect/Connect"))
+        .and(query_param("secret", "s3"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "Authenticated": false })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    let connected: Server = Server::connect(&server.uri(), device()).await.unwrap();
+    let pending = connected.quick_connect_start().await.unwrap();
+    assert_eq!(pending.code, "123456");
+    assert!(connected
+        .quick_connect_finish(&pending)
+        .await
+        .unwrap()
+        .is_none());
+
+    Mock::given(method("GET"))
+        .and(path("/QuickConnect/Connect"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "Authenticated": true })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/Users/AuthenticateWithQuickConnect"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({ "User": { "Id": USER_ID, "Name": "neo" }, "AccessToken": "tok" }),
+        ))
+        .mount(&server)
+        .await;
+    let session: Session = connected
+        .quick_connect_finish(&pending)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.info().user_name, "neo");
+}
+
+#[tokio::test]
+async fn similar_items_are_listed() {
+    let server: MockServer = fake_server("10.10.3").await;
+    let session: Session = signed_in(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/Items/abc/Similar"))
+        .and(authorized)
+        .and(query_param("limit", "12"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(items(&["A", "B"])))
+        .mount(&server)
+        .await;
+    assert_eq!(session.similar("abc").await.unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -284,7 +362,7 @@ async fn hostile_ids_never_reach_the_network() {
             Err(ApiError::InvalidId(_))
         ));
         assert!(matches!(
-            session.playback_plan(id, true).await,
+            session.playback_plan(id, true, None).await,
             Err(ApiError::InvalidId(_))
         ));
         assert!(matches!(
@@ -336,7 +414,7 @@ async fn playback_plan_streams_the_original_file_and_resumes() {
     )
     .await;
 
-    let plan: PlaybackPlan = session.playback_plan("ep1", true).await.unwrap();
+    let plan: PlaybackPlan = session.playback_plan("ep1", true, None).await.unwrap();
     let base: String = server.uri();
     assert_eq!(
         plan.stream_url,
@@ -358,7 +436,7 @@ async fn playback_plan_streams_the_original_file_and_resumes() {
     assert_eq!(plan.external_subtitles[0].language.as_deref(), Some("fre"));
     assert!(plan.external_subtitles[1].url.ends_with("/4/Stream.ass"));
 
-    let from_start: PlaybackPlan = session.playback_plan("ep1", false).await.unwrap();
+    let from_start: PlaybackPlan = session.playback_plan("ep1", false, None).await.unwrap();
     assert_eq!(from_start.start_seconds, 0.0);
 }
 
@@ -368,7 +446,7 @@ async fn item_without_media_is_not_playable() {
     let session: Session = signed_in(&server).await;
     mount_episode(&server, json!([])).await;
     assert_eq!(
-        session.playback_plan("ep1", true).await.unwrap_err(),
+        session.playback_plan("ep1", true, None).await.unwrap_err(),
         ApiError::NotPlayable
     );
 }
@@ -378,7 +456,7 @@ async fn playback_reports_carry_position_in_ticks() {
     let server: MockServer = fake_server("10.10.3").await;
     let session: Session = signed_in(&server).await;
     mount_episode(&server, json!([{ "Id": "ms1" }])).await;
-    let plan: PlaybackPlan = session.playback_plan("ep1", false).await.unwrap();
+    let plan: PlaybackPlan = session.playback_plan("ep1", false, None).await.unwrap();
 
     for (route, ticks, paused) in [
         ("/Sessions/Playing", 0_i64, false),

@@ -22,7 +22,12 @@ import {
   sharePercent,
   ticksToHours,
   trackSignature,
+  activeSegment,
+  chapterAt,
+  nextInQueue,
+  sameLanguage,
   tracksOfKind,
+  trackToSelect,
 } from "./format.ts";
 import type { MediaItem, Track } from "./types.ts";
 
@@ -47,6 +52,11 @@ function item(overrides: Partial<MediaItem>): MediaItem {
     genres: [],
     taglines: [],
     userData: { playbackPositionTicks: 0, played: false, isFavorite: false, playedPercentage: null },
+    people: [],
+    mediaSources: [],
+    remoteTrailers: [],
+    localTrailerCount: null,
+    albumArtist: null,
     ...overrides,
   };
 }
@@ -106,7 +116,9 @@ test("kinds", (): void => {
   assert.equal(isPlayable(item({ kind: "Series" })), false);
   assert.equal(isShownLibrary(item({ collectionType: "movies" })), true);
   assert.equal(isShownLibrary(item({ collectionType: null })), true);
-  assert.equal(isShownLibrary(item({ collectionType: "music" })), false);
+  assert.equal(isPlayable(item({ kind: "Audio" })), true);
+  assert.equal(isShownLibrary(item({ collectionType: "music" })), true);
+  assert.equal(isShownLibrary(item({ collectionType: "books" })), false);
 });
 
 test("imageUrl picks the right image and escapes its parts", (): void => {
@@ -130,8 +142,8 @@ test("imageUrl picks the right image and escapes its parts", (): void => {
 
 test("tracks", (): void => {
   const tracks: readonly Track[] = [
-    { id: 1, kind: "audio", label: "eng", selected: true },
-    { id: 1, kind: "subtitle", label: "fre", selected: false },
+    { id: 1, kind: "audio", label: "eng", lang: "eng", selected: true },
+    { id: 1, kind: "subtitle", label: "fre", lang: "fre", selected: false },
   ];
   assert.deepEqual(tracksOfKind(tracks, "subtitle"), [tracks[1]]);
   const changed: readonly Track[] = [tracks[0]!, { ...tracks[1]!, selected: true }];
@@ -200,4 +212,38 @@ test("sharePercent scales bars against the largest one", (): void => {
   assert.equal(sharePercent(300, 200), 100);
   assert.equal(sharePercent(5, 0), 0);
   assert.equal(sharePercent(Number.NaN, 10), 0);
+});
+
+test("preferred language picks a track only when a switch is needed", (): void => {
+  const tracks: readonly Track[] = [
+    { id: 1, kind: "audio", label: "English", lang: "eng", selected: true },
+    { id: 2, kind: "audio", label: "Français", lang: "fra", selected: false },
+    { id: 1, kind: "subtitle", label: "Français", lang: "fr", selected: false },
+  ];
+  assert.equal(sameLanguage("FRE", "fr"), true);
+  assert.equal(sameLanguage("eng", "fre"), false);
+  assert.equal(sameLanguage(null, "eng"), false);
+  assert.equal(trackToSelect(tracks, "audio", "fre")?.id, 2);
+  assert.equal(trackToSelect(tracks, "audio", "en"), null);
+  assert.equal(trackToSelect(tracks, "audio", ""), null);
+  assert.equal(trackToSelect(tracks, "audio", "jpn"), null);
+  assert.equal(trackToSelect(tracks, "subtitle", "fre")?.id, 1);
+});
+
+test("segments, queues and chapters are located by position", (): void => {
+  const intro = { kind: "intro", start: 10, end: 70 } as const;
+  assert.equal(activeSegment([intro], 9), null);
+  assert.equal(activeSegment([intro], 30), intro);
+  assert.equal(activeSegment([intro], 69.5), null);
+  assert.equal(nextInQueue(["a", "b", "c"], "b", 1), "c");
+  assert.equal(nextInQueue(["a", "b", "c"], "a", -1), null);
+  assert.equal(nextInQueue(["a", "b", "c"], "c", 1), null);
+  assert.equal(nextInQueue(["a"], "z", 1), null);
+  const chapters = [
+    { title: "One", time: 0 },
+    { title: "Two", time: 60 },
+  ];
+  assert.equal(chapterAt(chapters, 59), 0);
+  assert.equal(chapterAt(chapters, 60), 1);
+  assert.equal(chapterAt([], 5), -1);
 });

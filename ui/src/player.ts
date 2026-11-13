@@ -3,18 +3,45 @@
 import * as api from "./api.ts";
 import { draggable, windowControls } from "./chrome.ts";
 import { button, h, icon, iconButton, setIcon, type IconName } from "./dom.ts";
-import { errorMessage, formatClock, seekTimeAt, trackSignature, tracksOfKind } from "./format.ts";
-import type { PlaybackClosed, PlayerAction, PlayerState, Track, TrackKind } from "./types.ts";
+import {
+  activeSegment,
+  chapterAt,
+  errorMessage,
+  formatClock,
+  nextInQueue,
+  seekTimeAt,
+  trackSignature,
+  tracksOfKind,
+  trackToSelect,
+} from "./format.ts";
+import { loadPrefs, savePrefs, type Prefs } from "./prefs.ts";
+import type {
+  Chapter,
+  NowPlaying,
+  PlaybackClosed,
+  PlayerAction,
+  PlayerState,
+  Segment,
+  Track,
+  TrackKind,
+} from "./types.ts";
 
 const HIDE_CONTROLS_AFTER_MS: number = 3000;
 const SEEK_STEP_SECONDS: number = 10;
 const VOLUME_STEP: number = 5;
+const SPEEDS: readonly number[] = [0.5, 0.75, 1, 1.25, 1.5, 2];
+const UP_NEXT_SECONDS: number = 10;
+const SUBTITLE_SIZE_STEP: number = 0.1;
+const SUBTITLE_DELAY_STEP: number = 0.1;
+const SUBTITLE_POSITION_STEP: number = 5;
 
 export interface PlayerView {
   /** Shows the overlay while the player loads. */
   open(): void;
   /** Hides the overlay; used when playback could not even start. */
   close(): void;
+  /** Playback began: what is playing, and the list it is part of (empty when on its own). */
+  started(info: NowPlaying, queue: readonly string[]): void;
 }
 
 interface MenuItem {
@@ -26,6 +53,8 @@ interface MenuItem {
 /** A button that opens a list of choices above itself. */
 interface Menu {
   readonly element: HTMLElement;
+  /** The opened panel, for controls that are not choices. */
+  readonly panel: HTMLElement;
   isOpen(): boolean;
   close(): void;
   /** Replaces the choices; the menu disappears when there are fewer than `minimum`. */
@@ -56,6 +85,7 @@ function createMenu(iconName: IconName, label: string): Menu {
 
   return {
     element,
+    panel,
     isOpen: (): boolean => !panel.hidden,
     close: (): void => setOpen(false),
     setItems(items: readonly MenuItem[], minimum: number): void {
@@ -80,6 +110,21 @@ function createMenu(iconName: IconName, label: string): Menu {
   };
 }
 
+/** A value with a button on each side to lower and raise it. */
+interface Stepper {
+  readonly row: HTMLElement;
+  readonly value: HTMLElement;
+}
+
+function stepper(label: string, onStep: (direction: -1 | 1) => void): Stepper {
+  const value: HTMLElement = h("span", "menu-step-value");
+  const less: HTMLButtonElement = button("menu-step-button", (): void => onStep(-1), "−");
+  const more: HTMLButtonElement = button("menu-step-button", (): void => onStep(1), "+");
+  less.setAttribute("aria-label", `${label}: less`);
+  more.setAttribute("aria-label", `${label}: more`);
+  return { row: h("div", "menu-step", h("span", "menu-step-label", label), less, value, more), value };
+}
+
 function range(className: string, label: string): HTMLInputElement {
   const input: HTMLInputElement = h("input", `range ${className}`);
   input.type = "range";
@@ -99,12 +144,19 @@ export function createPlayer(
   root: HTMLElement,
   onClosed: (closed: PlaybackClosed) => void,
   notify: (message: string) => void,
+  playItem: (itemId: string, queue: readonly string[]) => void,
 ): PlayerView {
   let state: PlayerState | null = null;
+  let now: NowPlaying | null = null;
+  let queue: readonly string[] = [];
   let seeking: boolean = false;
   let fullscreen: boolean = false;
   let signature: string = "";
+  let trackSet: string = "";
+  let chapterKey: string = "";
+  let markKey: string = "";
   let hideTimer: number = 0;
+  let countdownTimer: number = 0;
 
   function send(action: PlayerAction): void {
     api.playerCommand(action).catch((error: unknown): void => notify(errorMessage(error)));
@@ -150,14 +202,52 @@ export function createPlayer(
     }
   }
 
+  /** What plays before (`-1`) or after (`1`) the current item: its list first, else its show. */
+  function neighbour(step: -1 | 1): string | null {
+    if (now === null) {
+      return null;
+    }
+    if (queue.length > 0) {
+      return nextInQueue(queue, now.itemId, step);
+    }
+    return step === 1 ? now.nextId : now.previousId;
+  }
+
+  function playNeighbour(step: -1 | 1): void {
+    const target: string | null = neighbour(step);
+    if (target !== null) {
+      playItem(target, queue);
+    }
+  }
+
+  function skipSegment(): void {
+    const segment: Segment | null = state === null || now === null ? null : activeSegment(now.segments, state.position);
+    if (segment === null) {
+      return;
+    }
+    // Skipping the credits of an episode means wanting the next one.
+    if (segment.kind === "outro" && neighbour(1) !== null) {
+      playNeighbour(1);
+    } else {
+      send({ type: "seek", seconds: segment.end });
+    }
+  }
+
   const title: HTMLElement = h("span", "player-title");
   const status: HTMLElement = h("div", "player-status", h("span", "spinner"));
   status.setAttribute("role", "status");
   status.setAttribute("aria-label", "Loading");
   const flash: HTMLElement = h("div", "player-flash");
   const surface: HTMLElement = h("div", "player-surface");
+  const cover: HTMLImageElement = h("img", "player-cover");
+  cover.alt = "";
+  cover.hidden = true;
   const playButton: HTMLButtonElement = iconButton("pause", "Pause (Space)", togglePause);
   playButton.classList.add("large");
+  const previousButton: HTMLButtonElement = iconButton("skipBack", "Previous", (): void => playNeighbour(-1));
+  const nextButton: HTMLButtonElement = iconButton("skipForward", "Next (N)", (): void => playNeighbour(1));
+  const skipButton: HTMLButtonElement = button("button skip-button", skipSegment, "");
+  skipButton.hidden = true;
   const muteButton: HTMLButtonElement = iconButton("volume", "Mute (M)", (): void => send({ type: "toggleMute" }));
   const fullscreenButton: HTMLButtonElement = iconButton("fullscreen", "Fullscreen (F)", (): void =>
     setFullscreen(!fullscreen),
@@ -166,11 +256,83 @@ export function createPlayer(
   const total: HTMLElement = h("span", "player-time muted", "0:00");
   const seek: HTMLInputElement = range("seek", "Seek");
   const seekTip: HTMLElement = h("span", "seek-tip");
-  const seekWrap: HTMLElement = h("div", "seek-wrap", seek, seekTip);
+  const seekMarks: HTMLElement = h("div", "seek-marks");
+  const seekWrap: HTMLElement = h("div", "seek-wrap", seek, seekMarks, seekTip);
   const volume: HTMLInputElement = range("volume", "Volume");
   volume.max = "100";
   const audio: Menu = createMenu("audio", "Audio");
   const subtitles: Menu = createMenu("captions", "Subtitles");
+  const speed: Menu = createMenu("speed", "Speed");
+  const chapters: Menu = createMenu("list", "Chapters");
+  const menus: readonly Menu[] = [audio, subtitles, speed, chapters];
+  const anyMenuOpen = (): boolean => menus.some((menu: Menu): boolean => menu.isOpen());
+  const closeMenus = (): void => menus.forEach((menu: Menu): void => menu.close());
+
+  // Subtitle look and timing live under the subtitle choices.
+  const subtitleSize: Stepper = stepper("Size", (direction: -1 | 1): void => {
+    if (state !== null) {
+      send({ type: "setSubScale", scale: state.subScale + direction * SUBTITLE_SIZE_STEP });
+    }
+  });
+  const subtitleDelay: Stepper = stepper("Delay", (direction: -1 | 1): void => {
+    if (state !== null) {
+      send({ type: "setSubDelay", seconds: state.subDelay + direction * SUBTITLE_DELAY_STEP });
+    }
+  });
+  const subtitleHeight: Stepper = stepper("Height", (direction: -1 | 1): void => {
+    if (state !== null) {
+      // The player counts from the top: raising the subtitles lowers the number.
+      send({ type: "setSubPos", position: state.subPos - direction * SUBTITLE_POSITION_STEP });
+    }
+  });
+  subtitles.panel.append(h("div", "menu-extra", subtitleSize.row, subtitleDelay.row, subtitleHeight.row));
+
+  // Shown between two episodes: the next one starts by itself unless the user says no.
+  const upNextText: HTMLElement = h("p", "upnext-text");
+  const upNext: HTMLElement = h(
+    "div",
+    "player-upnext",
+    upNextText,
+    h(
+      "div",
+      "actions",
+      button("button primary large", (): void => finishCountdown(true), icon("play"), "Play now"),
+      button("button large", (): void => finishCountdown(false), "Cancel"),
+    ),
+  );
+  upNext.hidden = true;
+  let upNextId: string | null = null;
+
+  function startCountdown(itemId: string): void {
+    let left: number = UP_NEXT_SECONDS;
+    upNextId = itemId;
+    upNext.hidden = false;
+    status.hidden = true;
+    root.classList.remove("idle");
+    const tick = (): void => {
+      upNextText.textContent = `Next episode in ${left} s`;
+      if (left <= 0) {
+        finishCountdown(true);
+      } else {
+        left -= 1;
+        countdownTimer = window.setTimeout(tick, 1000);
+      }
+    };
+    tick();
+  }
+
+  function finishCountdown(play: boolean): void {
+    const target: string | null = upNextId;
+    window.clearTimeout(countdownTimer);
+    countdownTimer = 0;
+    upNextId = null;
+    upNext.hidden = true;
+    if (play && target !== null) {
+      playItem(target, queue);
+    } else {
+      hide();
+    }
+  }
 
   function showTime(position: number, duration: number): void {
     time.textContent = formatClock(position);
@@ -181,8 +343,8 @@ export function createPlayer(
     root.classList.remove("idle");
     window.clearTimeout(hideTimer);
     hideTimer = window.setTimeout((): void => {
-      // Controls stay while paused, while dragging, and while a menu is open.
-      const busy: boolean = state === null || state.paused || seeking || audio.isOpen() || subtitles.isOpen();
+      // Controls stay while paused, while dragging, while a menu is open, between episodes.
+      const busy: boolean = state === null || state.paused || seeking || anyMenuOpen() || upNextId !== null;
       root.classList.toggle("idle", !busy);
     }, HIDE_CONTROLS_AFTER_MS);
   }
@@ -192,10 +354,65 @@ export function createPlayer(
       (track: Track): MenuItem => ({
         label: track.label,
         selected: track.selected,
-        choose: (): void =>
-          send(kind === "audio" ? { type: "selectAudio", id: track.id } : { type: "selectSubtitle", id: track.id }),
+        choose: (): void => {
+          // A choice made here is the one to make again for the next file.
+          if (track.lang !== null) {
+            savePrefs(kind === "audio" ? { audioLang: track.lang } : { subtitleLang: track.lang });
+          }
+          send(kind === "audio" ? { type: "selectAudio", id: track.id } : { type: "selectSubtitle", id: track.id });
+        },
       }),
     );
+  }
+
+  /** Picks the audio and subtitles the user prefers, once per set of tracks. */
+  function applyPreferences(tracks: readonly Track[]): void {
+    const prefs: Prefs = loadPrefs();
+    const wantedAudio: Track | null = trackToSelect(tracks, "audio", prefs.audioLang);
+    if (wantedAudio !== null) {
+      send({ type: "selectAudio", id: wantedAudio.id });
+    }
+    if (prefs.subtitleLang === "off") {
+      if (tracksOfKind(tracks, "subtitle").some((track: Track): boolean => track.selected)) {
+        send({ type: "selectSubtitle", id: null });
+      }
+    } else {
+      const wantedSubtitle: Track | null = trackToSelect(tracks, "subtitle", prefs.subtitleLang);
+      if (wantedSubtitle !== null) {
+        send({ type: "selectSubtitle", id: wantedSubtitle.id });
+      }
+    }
+  }
+
+  function drawChapters(list: readonly Chapter[], position: number, duration: number): void {
+    const current: number = chapterAt(list, position);
+    const nextKey: string = `${list.length}:${current}`;
+    if (nextKey !== chapterKey) {
+      chapterKey = nextKey;
+      chapters.setItems(
+        list.map(
+          (chapter: Chapter, index: number): MenuItem => ({
+            label: `${formatClock(chapter.time)}  ${chapter.title === "" ? `Chapter ${index + 1}` : chapter.title}`,
+            selected: index === current,
+            choose: (): void => send({ type: "seek", seconds: chapter.time }),
+          }),
+        ),
+        2,
+      );
+    }
+    const nextMarks: string = `${list.length}:${duration}`;
+    if (nextMarks !== markKey) {
+      markKey = nextMarks;
+      seekMarks.replaceChildren(
+        ...list
+          .filter((chapter: Chapter): boolean => duration > 0 && chapter.time > 0 && chapter.time < duration)
+          .map((chapter: Chapter): HTMLElement => {
+            const mark: HTMLElement = h("span", "");
+            mark.style.left = `${(chapter.time / duration) * 100}%`;
+            return mark;
+          }),
+      );
+    }
   }
 
   function draw(next: PlayerState): void {
@@ -228,6 +445,29 @@ export function createPlayer(
     if (previous === null || previous.muted !== next.muted) {
       setIcon(muteButton, next.muted ? "mute" : "volume", next.muted ? "Unmute (M)" : "Mute (M)");
     }
+    if (previous === null || previous.speed !== next.speed) {
+      speed.setItems(
+        SPEEDS.map(
+          (value: number): MenuItem => ({
+            label: value === 1 ? "Normal" : `${value}×`,
+            selected: value === next.speed,
+            choose: (): void => send({ type: "setSpeed", speed: value }),
+          }),
+        ),
+        1,
+      );
+    }
+    subtitleSize.value.textContent = `${Math.round(next.subScale * 100)}%`;
+    subtitleDelay.value.textContent = `${next.subDelay.toFixed(1)} s`;
+    subtitleHeight.value.textContent = `${Math.round(100 - next.subPos)}%`;
+    drawChapters(next.chapters, next.position, next.duration);
+
+    const segment: Segment | null = now === null ? null : activeSegment(now.segments, next.position);
+    skipButton.hidden = segment === null;
+    if (segment !== null) {
+      skipButton.textContent = segment.kind === "intro" ? "Skip intro" : "Skip credits";
+    }
+
     const nextSignature: string = trackSignature(next.tracks);
     // Rebuilding on every tick would reset a menu the user is reading.
     if (nextSignature !== signature) {
@@ -236,32 +476,59 @@ export function createPlayer(
       const off: MenuItem = {
         label: "Off",
         selected: !subtitleItems.some((item: MenuItem): boolean => item.selected),
-        choose: (): void => send({ type: "selectSubtitle", id: null }),
+        choose: (): void => {
+          savePrefs({ subtitleLang: "off" });
+          send({ type: "selectSubtitle", id: null });
+        },
       };
       // One audio track is no choice; "Off" alone means there is nothing to turn on.
       audio.setItems(trackItems(next.tracks, "audio"), 2);
       subtitles.setItems([off, ...subtitleItems], 2);
     }
+    // Subtitle files arrive after the stream: preferences apply again when tracks appear,
+    // never when only the selection changed.
+    const nextTrackSet: string = next.tracks.map((track: Track): string => `${track.kind}:${track.id}`).join("|");
+    if (nextTrackSet !== trackSet) {
+      trackSet = nextTrackSet;
+      applyPreferences(next.tracks);
+    }
+  }
+
+  /** Forgets everything about the file that was playing. */
+  function reset(): void {
+    window.clearTimeout(countdownTimer);
+    countdownTimer = 0;
+    upNextId = null;
+    upNext.hidden = true;
+    skipButton.hidden = true;
+    closeMenus();
+    state = null;
+    signature = "";
+    trackSet = "";
+    chapterKey = "";
+    markKey = "";
+    seekMarks.replaceChildren();
   }
 
   function hide(): void {
     root.hidden = true;
-    root.classList.remove("idle", "paused", "loading");
+    root.classList.remove("idle", "paused", "loading", "audio");
     document.documentElement.classList.remove("playing");
     window.clearTimeout(hideTimer);
-    audio.close();
-    subtitles.close();
-    state = null;
-    signature = "";
+    reset();
+    now = null;
+    queue = [];
+    cover.hidden = true;
     if (fullscreen) {
       setFullscreen(false);
     }
   }
 
   function escape(): void {
-    if (audio.isOpen() || subtitles.isOpen()) {
-      audio.close();
-      subtitles.close();
+    if (anyMenuOpen()) {
+      closeMenus();
+    } else if (upNextId !== null) {
+      finishCountdown(false);
     } else if (fullscreen) {
       setFullscreen(false);
     } else {
@@ -278,6 +545,8 @@ export function createPlayer(
       k: togglePause,
       m: (): void => send({ type: "toggleMute" }),
       f: (): void => setFullscreen(!fullscreen),
+      n: (): void => playNeighbour(1),
+      s: skipSegment,
       ArrowLeft: (): void => seekBy(-SEEK_STEP_SECONDS),
       ArrowRight: (): void => seekBy(SEEK_STEP_SECONDS),
       ArrowUp: (): void => volumeBy(VOLUME_STEP),
@@ -323,8 +592,11 @@ export function createPlayer(
 
   root.replaceChildren(
     surface,
+    cover,
     status,
     flash,
+    upNext,
+    skipButton,
     draggable(
       h(
         "header",
@@ -342,10 +614,14 @@ export function createPlayer(
       h(
         "div",
         "player-row",
+        previousButton,
         iconButton("rewind", "Back 10 seconds (←)", (): void => seekBy(-SEEK_STEP_SECONDS)),
         playButton,
         iconButton("forward", "Forward 10 seconds (→)", (): void => seekBy(SEEK_STEP_SECONDS)),
+        nextButton,
         h("span", "spacer"),
+        chapters.element,
+        speed.element,
         audio.element,
         subtitles.element,
         h("div", "volume-group", muteButton, volume),
@@ -356,16 +632,33 @@ export function createPlayer(
 
   void api.onPlayerState(draw);
   void api.onPlayerClosed((closed: PlaybackClosed): void => {
-    hide();
+    // Only a file that played to its end leads to the next one; a stop is a stop.
+    const next: string | null = closed.ended && closed.error === null ? neighbour(1) : null;
+    const wasAudio: boolean = now !== null && now.audioOnly;
     onClosed(closed);
+    if (next === null || !loadPrefs().autoplayNext) {
+      hide();
+      return;
+    }
+    // The video is gone and the window is see-through: stay opaque in between.
+    root.classList.add("loading");
+    reset();
+    // Songs and lists follow on without a pause; episodes leave time to say no.
+    if (wasAudio || queue.length > 0) {
+      playItem(next, queue);
+    } else {
+      startCountdown(next);
+    }
   });
 
   return {
     open(): void {
+      reset();
       title.textContent = "";
       status.hidden = false;
       audio.setItems([], 2);
       subtitles.setItems([], 2);
+      chapters.setItems([], 2);
       seek.value = "0";
       paint(seek);
       showTime(0, 0);
@@ -375,5 +668,19 @@ export function createPlayer(
       wake();
     },
     close: hide,
+    started(info: NowPlaying, list: readonly string[]): void {
+      now = info;
+      queue = list;
+      previousButton.disabled = neighbour(-1) === null;
+      nextButton.disabled = neighbour(1) === null;
+      root.classList.toggle("audio", info.audioOnly);
+      cover.hidden = !(info.audioOnly && info.posterUrl !== null);
+      if (info.posterUrl !== null) {
+        cover.src = info.posterUrl;
+      }
+      if (loadPrefs().startFullscreen && !fullscreen && !info.audioOnly) {
+        setFullscreen(true);
+      }
+    },
   };
 }

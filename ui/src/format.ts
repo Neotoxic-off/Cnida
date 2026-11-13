@@ -1,10 +1,23 @@
 // Pure presentation logic. No DOM, no I/O: everything here is unit tested.
 
-import type { CardShape, MediaItem, Route, Spotlight, Track, TrackKind } from "./types.ts";
+import type { CardShape, Chapter, MediaItem, Person, Route, Segment, Spotlight, Track, TrackKind } from "./types.ts";
 
 const TICKS_PER_SECOND: number = 10_000_000;
-/** Library types Gellyfin does not play (no music, books, photos or live TV). */
-const HIDDEN_LIBRARIES: readonly string[] = ["music", "books", "photos", "livetv", "playlists"];
+/** Library types Gellyfin does not play (no books, photos or live TV). */
+const HIDDEN_LIBRARIES: readonly string[] = ["books", "photos", "livetv"];
+/** Codes video files use for the same language. */
+const LANGUAGE_CODES: readonly (readonly string[])[] = [
+  ["eng", "en"],
+  ["fre", "fra", "fr"],
+  ["ger", "deu", "de"],
+  ["spa", "es"],
+  ["ita", "it"],
+  ["por", "pt"],
+  ["jpn", "ja"],
+  ["kor", "ko"],
+  ["chi", "zho", "zh"],
+  ["rus", "ru"],
+];
 
 export function ticksToSeconds(ticks: number): number {
   return ticks / TICKS_PER_SECOND;
@@ -48,6 +61,9 @@ export function cardSubtitle(item: MediaItem): string {
     const code: string | null = episodeCode(item);
     return code === null ? item.name : `${code} · ${item.name}`;
   }
+  if (item.kind === "MusicAlbum" || item.kind === "Audio") {
+    return item.albumArtist ?? "";
+  }
   return item.productionYear === null ? "" : String(item.productionYear);
 }
 
@@ -66,7 +82,7 @@ export function canResume(item: MediaItem): boolean {
 }
 
 export function isPlayable(item: MediaItem): boolean {
-  return item.kind === "Movie" || item.kind === "Episode" || item.kind === "Video";
+  return item.kind === "Movie" || item.kind === "Episode" || item.kind === "Video" || item.kind === "Audio";
 }
 
 export function isShownLibrary(view: MediaItem): boolean {
@@ -122,9 +138,11 @@ export function routeKey(route: Route): string {
     case "home":
     case "favorites":
     case "stats":
+    case "settings":
       return route.name;
     case "library":
     case "item":
+    case "person":
       return `${route.name}:${route.id}`;
     case "search":
       return `search:${route.term}`;
@@ -175,4 +193,61 @@ export function sharePercent(value: number, largest: number): number {
     return 0;
   }
   return Math.min(100, Math.max(0, (value / largest) * 100));
+}
+
+/** Whether two language codes from video files mean the same language. */
+export function sameLanguage(first: string | null, second: string | null): boolean {
+  if (first === null || second === null) {
+    return false;
+  }
+  const a: string = first.toLowerCase();
+  const b: string = second.toLowerCase();
+  return a === b || LANGUAGE_CODES.some((codes: readonly string[]): boolean => codes.includes(a) && codes.includes(b));
+}
+
+/** The track to switch to so that `lang` plays; `null` when it already does, or cannot. */
+export function trackToSelect(tracks: readonly Track[], kind: TrackKind, lang: string): Track | null {
+  if (lang === "") {
+    return null;
+  }
+  const candidates: readonly Track[] = tracksOfKind(tracks, kind);
+  const current: Track | undefined = candidates.find((track: Track): boolean => track.selected);
+  if (current !== undefined && sameLanguage(current.lang, lang)) {
+    return null;
+  }
+  return candidates.find((track: Track): boolean => sameLanguage(track.lang, lang)) ?? null;
+}
+
+/** The intro or credits playing at `position`, unless it is about to end anyway. */
+export function activeSegment(segments: readonly Segment[], position: number): Segment | null {
+  return (
+    segments.find((segment: Segment): boolean => position >= segment.start && position < segment.end - 1) ?? null
+  );
+}
+
+/** The item before (`-1`) or after (`1`) `itemId` in a play queue. */
+export function nextInQueue(queue: readonly string[], itemId: string, step: -1 | 1): string | null {
+  const index: number = queue.indexOf(itemId);
+  return index < 0 ? null : (queue[index + step] ?? null);
+}
+
+/** Index of the chapter playing at `position`; `-1` before the first one. */
+export function chapterAt(chapters: readonly Chapter[], position: number): number {
+  let current: number = -1;
+  chapters.forEach((chapter: Chapter, index: number): void => {
+    if (chapter.time <= position) {
+      current = index;
+    }
+  });
+  return current;
+}
+
+/** URL of the portrait of a person, or `null` when there is none. */
+export function personImageUrl(serverUrl: string, person: Person, width: number): string | null {
+  if (person.primaryImageTag === null) {
+    return null;
+  }
+  const id: string = encodeURIComponent(person.id);
+  const tag: string = encodeURIComponent(person.primaryImageTag);
+  return `${serverUrl}/Items/${id}/Images/Primary?fillWidth=${width}&quality=90&tag=${tag}`;
 }
