@@ -28,11 +28,15 @@ fn vendored_mpv() -> Result<(), Box<dyn Error>> {
     println!("cargo:rustc-link-search=native={}", mpv_dir.display());
     println!("cargo:rerun-if-changed={}", mpv_dir.join(DLL).display());
 
-    // OUT_DIR is target/<profile>/build/<package>-<hash>/out; the exe lives three levels up.
+    // OUT_DIR is somewhere under target/<profile>/build/, how deep depends on the Cargo
+    // version; the exe lives in target/<profile>.
+    // shortcut: assumes build files and the exe share a target directory; if Cargo's
+    // `build-dir` is ever set apart, pass the exe directory in explicitly.
     let out_dir: PathBuf = PathBuf::from(env::var("OUT_DIR")?);
     let profile_dir: &Path = out_dir
         .ancestors()
-        .nth(3)
+        .find(|path: &&Path| path.file_name().is_some_and(|name| name == "build"))
+        .and_then(Path::parent)
         .ok_or("unexpected OUT_DIR layout")?;
     let source: PathBuf = mpv_dir.join(DLL);
     let target: PathBuf = profile_dir.join(DLL);
