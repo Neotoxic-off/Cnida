@@ -10,7 +10,9 @@ Set-StrictMode -Version Latest
 [string]$archive = Join-Path $target 'mpv-dev.7z'
 New-Item -ItemType Directory -Force $target | Out-Null
 
-$release = Invoke-RestMethod 'https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest'
+# CI passes a token: anonymous API calls from shared runners hit the rate limit.
+[hashtable]$headers = if ($env:GITHUB_TOKEN) { @{ Authorization = "Bearer $env:GITHUB_TOKEN" } } else { @{} }
+$release = Invoke-RestMethod 'https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest' -Headers $headers
 $asset = $release.assets | Where-Object { $_.name -match '^mpv-dev-x86_64-\d.*\.7z$' } | Select-Object -First 1
 if ($null -eq $asset) { throw 'No mpv-dev-x86_64 archive in the latest release.' }
 Write-Host "Downloading $($asset.name)"

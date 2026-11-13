@@ -169,8 +169,6 @@ function updateHeader(): void {
   backButton.hidden = forwardButton.hidden = !signedIn;
   backButton.disabled = stack.length < 2;
   forwardButton.disabled = forwardStack.length === 0;
-  const serverName: string = session?.serverName ?? "";
-  brandText.textContent = serverName === "" ? "Gellyfin" : serverName;
   if (!signedIn) {
     tabsHost.replaceChildren();
     sessionHost.replaceChildren();

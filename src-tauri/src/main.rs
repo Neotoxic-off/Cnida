@@ -12,6 +12,7 @@ use std::error::Error;
 use std::sync::atomic::AtomicU64;
 
 use gellyfin_core::Device;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tauri::{App, AppHandle, Manager, WebviewWindow, Window, WindowEvent};
 use tokio::sync::{Mutex, RwLock};
 
@@ -19,12 +20,23 @@ use crate::discord::Discord;
 use crate::player::Player;
 use crate::state::AppState;
 
+/// The native window id that libmpv's `wid` option expects on this platform.
+fn native_window_id(window: &WebviewWindow) -> Result<i64, Box<dyn Error>> {
+    match window.window_handle()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Ok(handle.hwnd.get() as i64),
+        RawWindowHandle::Xlib(handle) => Ok(handle.window as i64),
+        RawWindowHandle::Xcb(handle) => Ok(i64::from(handle.window.get())),
+        RawWindowHandle::AppKit(handle) => Ok(handle.ns_view.as_ptr() as i64),
+        _ => Err("the player cannot draw into this kind of window".into()),
+    }
+}
+
 fn setup(app: &mut App) -> Result<(), Box<dyn Error>> {
     let window: WebviewWindow = app
         .get_webview_window("main")
         .ok_or("the main window is missing")?;
     // The player draws into the native window; the transparent web UI sits on top of it.
-    let window_handle: i64 = window.hwnd()?.0 as i64;
+    let window_handle: i64 = native_window_id(&window)?;
     let host_name: String = std::env::var("COMPUTERNAME").unwrap_or_default();
     app.manage(AppState {
         device: Device::from_host_name(&host_name),
@@ -55,6 +67,9 @@ fn on_window_event(window: &Window, event: &WindowEvent) {
 }
 
 fn main() {
+    // libmpv can only embed into an X11 window: under Wayland, run through XWayland.
+    #[cfg(target_os = "linux")]
+    std::env::set_var("GDK_BACKEND", "x11");
     let result: tauri::Result<()> = tauri::Builder::default()
         .setup(setup)
         .on_window_event(on_window_event)
