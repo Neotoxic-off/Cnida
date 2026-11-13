@@ -1,9 +1,10 @@
 name: Release
 
-# Push a tag like v0.1.0 to build all three platforms and publish a GitHub release.
-# "Run workflow" builds the same archives without publishing.
+# Every push to master builds all three platforms. A tag like v0.1.0 also publishes a
+# GitHub release with the archives.
 on:
   push:
+    branches: [master]
     tags: ["v*"]
   workflow_dispatch:
 
