@@ -1,0 +1,6 @@
+/target
+/ui/node_modules
+/ui/static/js
+/src-tauri/gen
+# Third-party binaries, fetched by scripts/fetch-mpv.ps1
+/vendor/mpv

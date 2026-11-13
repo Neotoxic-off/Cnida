@@ -1,0 +1,648 @@
+//! Jellyfin HTTP client. A [`Server`] is reachable but anonymous; logging in yields a
+//! [`Session`], the only type that can call authenticated endpoints.
+
+use std::time::Duration;
+
+use reqwest::header::AUTHORIZATION;
+use reqwest::{Method, RequestBuilder, Response, StatusCode, Url};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::error::ApiError;
+use crate::models::{
+    seconds_to_ticks, ticks_to_seconds, AuthResponse, ExternalSubtitle, ItemsPage, MediaItem,
+    MediaSource, PlaybackInfo, PlaybackPlan, PublicInfo, SessionInfo, UserData, WatchStats,
+};
+
+const CLIENT_NAME: &str = "Gellyfin";
+const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The per-user routes this client calls (`/UserViews`, `/UserItems/...`) appeared in 10.9.
+const MIN_SERVER_VERSION: (u32, u32) = (10, 9);
+/// Item types shown in libraries, search and favorites.
+const BROWSABLE_TYPES: &str = "Movie,Series,Video";
+const SEARCHABLE_TYPES: &str = "Movie,Series,Episode,Video";
+
+/// Identifies this installation to the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Device {
+    id: String,
+    name: String,
+}
+
+impl Device {
+    /// Derives a stable device from the machine name, so no id has to be stored on disk.
+    pub fn from_host_name(host_name: &str) -> Device {
+        // The name ends up inside a quoted header value: keep only harmless characters.
+        let name: String = host_name
+            .chars()
+            .filter(|character| character.is_ascii_alphanumeric() || "-_".contains(*character))
+            .collect();
+        let name: String = if name.is_empty() {
+            "Windows".to_owned()
+        } else {
+            name
+        };
+        Device {
+            id: format!("gellyfin-{}", name.to_ascii_lowercase()),
+            name,
+        }
+    }
+
+    fn authorization(&self, token: Option<&str>) -> String {
+        let mut header: String = format!(
+            "MediaBrowser Client=\"{CLIENT_NAME}\", Device=\"{}\", DeviceId=\"{}\", Version=\"{CLIENT_VERSION}\"",
+            self.name, self.id
+        );
+        if let Some(token) = token {
+            header.push_str(&format!(", Token=\"{token}\""));
+        }
+        header
+    }
+}
+
+/// Which playback milestone is reported to the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackEvent {
+    /// Playback began.
+    Started,
+    /// Periodic position update.
+    Progress,
+    /// Playback ended; the server stores the resume position.
+    Stopped,
+}
+
+/// A reachable Jellyfin server, before login.
+#[derive(Debug, Clone)]
+pub struct Server {
+    http: reqwest::Client,
+    base: String,
+    device: Device,
+    info: PublicInfo,
+}
+
+impl Server {
+    /// Checks that `address` is a supported Jellyfin server.
+    pub async fn connect(address: &str, device: Device) -> Result<Server, ApiError> {
+        let base: String = normalize_address(address)?;
+        let http: reqwest::Client = http_client()?;
+        let info: PublicInfo = read_json(http.get(format!("{base}/System/Info/Public"))).await?;
+        if !is_supported_version(&info.version) {
+            return Err(ApiError::UnsupportedServer(info.version));
+        }
+        Ok(Server {
+            http,
+            base,
+            device,
+            info,
+        })
+    }
+
+    /// Display name of the server.
+    pub fn name(&self) -> &str {
+        &self.info.server_name
+    }
+
+    /// Signs in. The password is sent once and never kept.
+    pub async fn login(&self, user_name: &str, password: &str) -> Result<Session, ApiError> {
+        let request: RequestBuilder = self
+            .http
+            .post(format!("{}/Users/AuthenticateByName", self.base))
+            .header(AUTHORIZATION, self.device.authorization(None))
+            .json(&json!({ "Username": user_name, "Pw": password }));
+        let auth: AuthResponse = read_json(request).await?;
+        check_id(&auth.user.id)?;
+        Ok(Session {
+            http: self.http.clone(),
+            base: self.base.clone(),
+            authorization: self.device.authorization(Some(&auth.access_token)),
+            token: auth.access_token,
+            user_id: auth.user.id,
+            info: SessionInfo {
+                server_url: self.base.clone(),
+                server_name: self.info.server_name.clone(),
+                user_name: auth.user.name,
+            },
+        })
+    }
+}
+
+/// What must be kept to sign in again without the password. Deliberately not `Debug`: it
+/// holds the access token.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedSession {
+    /// Base URL of the server.
+    pub server_url: String,
+    /// Display name of the server.
+    pub server_name: String,
+    /// Id of the signed-in user.
+    pub user_id: String,
+    /// Display name of the signed-in user.
+    pub user_name: String,
+    /// The access token.
+    pub token: String,
+}
+
+/// A signed-in connection. Deliberately not `Debug`: it holds the access token.
+#[derive(Clone)]
+pub struct Session {
+    http: reqwest::Client,
+    base: String,
+    authorization: String,
+    token: String,
+    user_id: String,
+    info: SessionInfo,
+}
+
+impl Session {
+    /// What to keep in order to come back later with [`Session::restore`].
+    pub fn to_saved(&self) -> SavedSession {
+        SavedSession {
+            server_url: self.base.clone(),
+            server_name: self.info.server_name.clone(),
+            user_id: self.user_id.clone(),
+            user_name: self.info.user_name.clone(),
+            token: self.token.clone(),
+        }
+    }
+
+    /// Comes back with a saved session. Fails with [`ApiError::Unauthorized`] when the
+    /// server no longer accepts the token.
+    pub async fn restore(saved: SavedSession, device: Device) -> Result<Session, ApiError> {
+        let base: String = normalize_address(&saved.server_url)?;
+        check_id(&saved.user_id)?;
+        // The token goes into a quoted header value: anything unusual is not a token.
+        let plausible: bool = !saved.token.is_empty()
+            && saved.token.len() <= 256
+            && saved.token.chars().all(|c: char| c.is_ascii_alphanumeric());
+        if !plausible {
+            return Err(ApiError::Unauthorized);
+        }
+        let session: Session = Session {
+            http: http_client()?,
+            authorization: device.authorization(Some(&saved.token)),
+            token: saved.token,
+            user_id: saved.user_id,
+            info: SessionInfo {
+                server_url: base.clone(),
+                server_name: saved.server_name,
+                user_name: saved.user_name,
+            },
+            base,
+        };
+        expect_success(session.request(Method::GET, "/Users/Me")).await?;
+        Ok(session)
+    }
+
+    /// What the UI may know about this session.
+    pub fn info(&self) -> &SessionInfo {
+        &self.info
+    }
+
+    /// HTTP header line that lets the media player fetch streams. It carries the token in
+    /// a header, so the token never appears in a URL.
+    pub fn player_header(&self) -> String {
+        format!("Authorization: MediaBrowser Token=\"{}\"", self.token)
+    }
+
+    /// The libraries of the user.
+    pub async fn views(&self) -> Result<Vec<MediaItem>, ApiError> {
+        let page: ItemsPage = self.get("/UserViews", &[]).await?;
+        Ok(page.items)
+    }
+
+    /// One page of the movies and shows of a library, sorted by name.
+    pub async fn library_items(
+        &self,
+        library_id: &str,
+        start_index: u32,
+        limit: u32,
+    ) -> Result<ItemsPage, ApiError> {
+        let start_index: String = start_index.to_string();
+        let limit: String = limit.to_string();
+        let query: [(&str, &str); 7] = [
+            ("parentId", check_id(library_id)?),
+            ("recursive", "true"),
+            ("includeItemTypes", BROWSABLE_TYPES),
+            ("sortBy", "SortName"),
+            ("sortOrder", "Ascending"),
+            ("startIndex", &start_index),
+            ("limit", &limit),
+        ];
+        self.get("/Items", &query).await
+    }
+
+    /// One item with all its details.
+    pub async fn item(&self, item_id: &str) -> Result<MediaItem, ApiError> {
+        let path: String = format!("/Items/{}", check_id(item_id)?);
+        self.get(&path, &[]).await
+    }
+
+    /// The seasons of a show.
+    pub async fn seasons(&self, series_id: &str) -> Result<Vec<MediaItem>, ApiError> {
+        let path: String = format!("/Shows/{}/Seasons", check_id(series_id)?);
+        let page: ItemsPage = self.get(&path, &[]).await?;
+        Ok(page.items)
+    }
+
+    /// The episodes of one season of a show.
+    pub async fn episodes(
+        &self,
+        series_id: &str,
+        season_id: &str,
+    ) -> Result<Vec<MediaItem>, ApiError> {
+        let path: String = format!("/Shows/{}/Episodes", check_id(series_id)?);
+        let query: [(&str, &str); 2] = [("seasonId", check_id(season_id)?), ("fields", "Overview")];
+        let page: ItemsPage = self.get(&path, &query).await?;
+        Ok(page.items)
+    }
+
+    /// Items the user started and did not finish.
+    pub async fn resume_items(&self) -> Result<Vec<MediaItem>, ApiError> {
+        let query: [(&str, &str); 3] = [
+            ("mediaTypes", "Video"),
+            ("limit", "12"),
+            ("fields", "Overview"),
+        ];
+        let page: ItemsPage = self.get("/UserItems/Resume", &query).await?;
+        Ok(page.items)
+    }
+
+    /// The next unwatched episode of each show in progress.
+    pub async fn next_up(&self) -> Result<Vec<MediaItem>, ApiError> {
+        let page: ItemsPage = self
+            .get("/Shows/NextUp", &[("limit", "12"), ("fields", "Overview")])
+            .await?;
+        Ok(page.items)
+    }
+
+    /// Recently added items.
+    pub async fn latest(&self) -> Result<Vec<MediaItem>, ApiError> {
+        self.get("/Items/Latest", &[("limit", "18"), ("fields", "Overview")])
+            .await
+    }
+
+    /// Movies, shows and episodes whose name matches `term`.
+    pub async fn search(&self, term: &str) -> Result<Vec<MediaItem>, ApiError> {
+        let query: [(&str, &str); 4] = [
+            ("searchTerm", term),
+            ("recursive", "true"),
+            ("includeItemTypes", SEARCHABLE_TYPES),
+            ("limit", "48"),
+        ];
+        let page: ItemsPage = self.get("/Items", &query).await?;
+        Ok(page.items)
+    }
+
+    /// Everything the user marked as favorite.
+    pub async fn favorites(&self) -> Result<Vec<MediaItem>, ApiError> {
+        let query: [(&str, &str); 4] = [
+            ("filters", "IsFavorite"),
+            ("recursive", "true"),
+            ("includeItemTypes", SEARCHABLE_TYPES),
+            ("sortBy", "SortName"),
+        ];
+        let page: ItemsPage = self.get("/Items", &query).await?;
+        Ok(page.items)
+    }
+
+    /// Adds up everything the user has watched to the end.
+    pub async fn watch_stats(&self) -> Result<WatchStats, ApiError> {
+        let query: [(&str, &str); 5] = [
+            ("filters", "IsPlayed"),
+            ("recursive", "true"),
+            ("includeItemTypes", "Movie,Episode,Video"),
+            ("fields", "Genres"),
+            ("enableImageTypes", "Primary,Backdrop"),
+        ];
+        let page: ItemsPage = self.get("/Items", &query).await?;
+        Ok(WatchStats::from_items(page.items))
+    }
+
+    /// Marks or unmarks an item as favorite and returns its new state.
+    pub async fn set_favorite(&self, item_id: &str, favorite: bool) -> Result<UserData, ApiError> {
+        let path: String = format!("/UserFavoriteItems/{}", check_id(item_id)?);
+        read_json(self.request(toggle_method(favorite), &path)).await
+    }
+
+    /// Marks an item as watched or unwatched and returns its new state.
+    pub async fn set_played(&self, item_id: &str, played: bool) -> Result<UserData, ApiError> {
+        let path: String = format!("/UserPlayedItems/{}", check_id(item_id)?);
+        read_json(self.request(toggle_method(played), &path)).await
+    }
+
+    /// Prepares direct playback of an item. With `resume`, playback starts where the user
+    /// stopped; otherwise at the beginning.
+    pub async fn playback_plan(
+        &self,
+        item_id: &str,
+        resume: bool,
+    ) -> Result<PlaybackPlan, ApiError> {
+        let item: MediaItem = self.item(item_id).await?;
+        let path: String = format!("/Items/{}/PlaybackInfo", item.id);
+        let request: RequestBuilder = self.request(Method::POST, &path).json(&json!({}));
+        let info: PlaybackInfo = read_json(request).await?;
+        let source: MediaSource = info
+            .media_sources
+            .into_iter()
+            .next()
+            .ok_or(ApiError::NotPlayable)?;
+        check_id(&source.id)?;
+
+        let external_subtitles: Vec<ExternalSubtitle> = source
+            .media_streams
+            .iter()
+            .filter(|stream| stream.kind == "Subtitle" && stream.is_external)
+            .filter_map(|stream| {
+                let codec: &str = stream.codec.as_deref()?;
+                let safe: bool = codec.chars().all(|c| c.is_ascii_alphanumeric());
+                // Jellyfin names the SubRip codec "subrip" but serves it as "srt".
+                let format: &str = if codec == "subrip" { "srt" } else { codec };
+                safe.then(|| ExternalSubtitle {
+                    url: format!(
+                        "{}/Videos/{}/{}/Subtitles/{}/Stream.{format}",
+                        self.base, item.id, source.id, stream.index
+                    ),
+                    title: stream
+                        .display_title
+                        .clone()
+                        .unwrap_or_else(|| "External".to_owned()),
+                    language: stream.language.clone(),
+                })
+            })
+            .collect();
+
+        let start_seconds: f64 = if resume {
+            ticks_to_seconds(item.user_data.playback_position_ticks)
+        } else {
+            0.0
+        };
+        let title: String = match (
+            &item.series_name,
+            item.parent_index_number,
+            item.index_number,
+        ) {
+            (Some(series), Some(season), Some(episode)) => {
+                format!("{series} · S{season}:E{episode} · {}", item.name)
+            }
+            _ => item.name.clone(),
+        };
+        let episode_code: Option<String> = match (item.parent_index_number, item.index_number) {
+            (Some(season), Some(episode)) => Some(format!("S{season}:E{episode} · {}", item.name)),
+            _ => None,
+        };
+        let (headline, detail): (String, Option<String>) = match (&item.series_name, episode_code) {
+            (Some(series), code) => (series.clone(), code.or_else(|| Some(item.name.clone()))),
+            (None, _) => (
+                item.name.clone(),
+                item.production_year
+                    .map(|year: i32| -> String { year.to_string() }),
+            ),
+        };
+        // An episode is best recognized by the poster of its show.
+        let poster_owner: Option<&str> = match &item.series_id {
+            Some(series_id) => check_id(series_id).ok(),
+            None => item
+                .image_tags
+                .contains_key("Primary")
+                .then_some(item.id.as_str()),
+        };
+        let poster_url: Option<String> = poster_owner.map(|owner: &str| -> String {
+            format!(
+                "{}/Items/{owner}/Images/Primary?fillWidth=512&quality=90",
+                self.base
+            )
+        });
+        Ok(PlaybackPlan {
+            headline,
+            detail,
+            poster_url,
+            stream_url: format!(
+                "{}/Videos/{}/stream?static=true&mediaSourceId={}",
+                self.base, item.id, source.id
+            ),
+            item_id: item.id,
+            media_source_id: source.id,
+            play_session_id: info.play_session_id.unwrap_or_default(),
+            external_subtitles,
+            start_seconds,
+            title,
+        })
+    }
+
+    /// Tells the server where playback is, so it can show and store progress.
+    pub async fn report_playback(
+        &self,
+        event: PlaybackEvent,
+        plan: &PlaybackPlan,
+        position_seconds: f64,
+        paused: bool,
+    ) -> Result<(), ApiError> {
+        let path: &str = match event {
+            PlaybackEvent::Started => "/Sessions/Playing",
+            PlaybackEvent::Progress => "/Sessions/Playing/Progress",
+            PlaybackEvent::Stopped => "/Sessions/Playing/Stopped",
+        };
+        let body: Value = json!({
+            "ItemId": plan.item_id,
+            "MediaSourceId": plan.media_source_id,
+            "PlaySessionId": plan.play_session_id,
+            "PositionTicks": seconds_to_ticks(position_seconds),
+            "IsPaused": paused,
+            "CanSeek": true,
+            "PlayMethod": "DirectPlay",
+        });
+        expect_success(self.request(Method::POST, path).json(&body)).await
+    }
+
+    /// Revokes the access token on the server.
+    pub async fn logout(&self) -> Result<(), ApiError> {
+        expect_success(self.request(Method::POST, "/Sessions/Logout")).await
+    }
+
+    fn request(&self, method: Method, path: &str) -> RequestBuilder {
+        self.http
+            .request(method, format!("{}{path}", self.base))
+            .header(AUTHORIZATION, &self.authorization)
+            .query(&[("userId", &self.user_id)])
+    }
+
+    async fn get<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<T, ApiError> {
+        read_json(self.request(Method::GET, path).query(query)).await
+    }
+}
+
+fn http_client() -> Result<reqwest::Client, ApiError> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(network)
+}
+
+fn toggle_method(on: bool) -> Method {
+    if on {
+        Method::POST
+    } else {
+        Method::DELETE
+    }
+}
+
+fn network(error: reqwest::Error) -> ApiError {
+    // `without_url`: an error message must never echo a URL back to the UI.
+    ApiError::Network(error.without_url().to_string())
+}
+
+async fn send(request: RequestBuilder) -> Result<Response, ApiError> {
+    let response: Response = request.send().await.map_err(network)?;
+    let status: StatusCode = response.status();
+    if status == StatusCode::UNAUTHORIZED {
+        Err(ApiError::Unauthorized)
+    } else if !status.is_success() {
+        Err(ApiError::Http(status.as_u16()))
+    } else {
+        Ok(response)
+    }
+}
+
+async fn read_json<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, ApiError> {
+    send(request)
+        .await?
+        .json()
+        .await
+        .map_err(|error| ApiError::Decode(error.without_url().to_string()))
+}
+
+async fn expect_success(request: RequestBuilder) -> Result<(), ApiError> {
+    send(request).await.map(|_| ())
+}
+
+/// Ids are interpolated into URL paths: only GUID characters may pass.
+fn check_id(id: &str) -> Result<&str, ApiError> {
+    let valid: bool = !id.is_empty()
+        && id.len() <= 64
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    if valid {
+        Ok(id)
+    } else {
+        Err(ApiError::InvalidId(id.to_owned()))
+    }
+}
+
+/// Turns what the user typed into a base URL without trailing slash.
+fn normalize_address(address: &str) -> Result<String, ApiError> {
+    let trimmed: &str = address.trim();
+    if trimmed.is_empty() {
+        return Err(invalid_address(address));
+    }
+    // People type "192.168.1.10:8096"; Jellyfin's default is plain http.
+    let with_scheme: String = if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let url: Url = Url::parse(&with_scheme).map_err(|_| invalid_address(address))?;
+    let acceptable: bool = matches!(url.scheme(), "http" | "https")
+        && url.has_host()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none();
+    if !acceptable {
+        return Err(invalid_address(address));
+    }
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
+fn invalid_address(address: &str) -> ApiError {
+    ApiError::InvalidUrl(address.to_owned())
+}
+
+fn is_supported_version(version: &str) -> bool {
+    let parts: Vec<Option<u32>> = version
+        .split('.')
+        .map(|part: &str| -> Option<u32> { part.parse().ok() })
+        .collect();
+    match (
+        parts.first().copied().flatten(),
+        parts.get(1).copied().flatten(),
+    ) {
+        (Some(major), Some(minor)) => (major, minor) >= MIN_SERVER_VERSION,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_addresses() {
+        assert_eq!(
+            normalize_address(" 192.168.1.10:8096/ "),
+            Ok("http://192.168.1.10:8096".to_owned())
+        );
+        assert_eq!(
+            normalize_address("https://tv.example.com/jellyfin/"),
+            Ok("https://tv.example.com/jellyfin".to_owned())
+        );
+    }
+
+    #[test]
+    fn rejects_unusable_addresses() {
+        for address in [
+            "",
+            "   ",
+            "ftp://host",
+            "file:///c:/x",
+            "http://user:pw@host",
+            "http://host/?a=b",
+            "http://",
+        ] {
+            assert!(
+                matches!(normalize_address(address), Err(ApiError::InvalidUrl(_))),
+                "{address}"
+            );
+        }
+    }
+
+    #[test]
+    fn checks_ids() {
+        assert!(check_id("0a1B2c3d-4e5f").is_ok());
+        for id in ["", "../System", "a/b", "a?b=c", "a b", &"a".repeat(65)] {
+            assert_eq!(
+                check_id(id),
+                Err(ApiError::InvalidId(id.to_owned())),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn checks_server_versions() {
+        assert!(is_supported_version("10.9.0"));
+        assert!(is_supported_version("10.11.2"));
+        assert!(is_supported_version("11.0"));
+        assert!(!is_supported_version("10.8.13"));
+        assert!(!is_supported_version("banana"));
+        assert!(!is_supported_version(""));
+    }
+
+    #[test]
+    fn device_is_stable_and_header_safe() {
+        let device: Device = Device::from_host_name("Neo's \"PC\", 2");
+        assert_eq!(device, Device::from_host_name("Neo's \"PC\", 2"));
+        assert_eq!(device.name, "NeosPC2");
+        assert_eq!(device.id, "gellyfin-neospc2");
+        assert_eq!(Device::from_host_name("").name, "Windows");
+        let header: String = device.authorization(Some("tok"));
+        assert!(header.starts_with("MediaBrowser Client=\"Gellyfin\""));
+        assert!(header.ends_with("Token=\"tok\""));
+        assert!(!device.authorization(None).contains("Token"));
+    }
+}

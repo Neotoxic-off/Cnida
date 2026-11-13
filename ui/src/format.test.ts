@@ -1,0 +1,203 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import {
+  canResume,
+  cardSubtitle,
+  cardTitle,
+  episodeCode,
+  errorMessage,
+  formatClock,
+  formatCount,
+  formatDays,
+  formatRuntime,
+  imageUrl,
+  imageWidth,
+  isPlayable,
+  isShownLibrary,
+  pickSpotlight,
+  progressPercent,
+  routeKey,
+  seekTimeAt,
+  sharePercent,
+  ticksToHours,
+  trackSignature,
+  tracksOfKind,
+} from "./format.ts";
+import type { MediaItem, Track } from "./types.ts";
+
+function item(overrides: Partial<MediaItem>): MediaItem {
+  return {
+    id: "i1",
+    name: "Alien",
+    kind: "Movie",
+    overview: null,
+    productionYear: 1979,
+    runTimeTicks: 70_200_000_000,
+    seriesName: null,
+    seriesId: null,
+    seasonId: null,
+    indexNumber: null,
+    parentIndexNumber: null,
+    collectionType: null,
+    communityRating: null,
+    officialRating: null,
+    imageTags: { Primary: "p1" },
+    backdropImageTags: ["b1"],
+    genres: [],
+    taglines: [],
+    userData: { playbackPositionTicks: 0, played: false, isFavorite: false, playedPercentage: null },
+    ...overrides,
+  };
+}
+
+const episode: MediaItem = item({
+  kind: "Episode",
+  name: "Pilot",
+  seriesName: "Lost",
+  parentIndexNumber: 1,
+  indexNumber: 2,
+});
+
+test("formatClock", (): void => {
+  assert.equal(formatClock(0), "0:00");
+  assert.equal(formatClock(75), "1:15");
+  assert.equal(formatClock(3725.9), "1:02:05");
+  assert.equal(formatClock(-4), "0:00");
+  assert.equal(formatClock(Number.NaN), "0:00");
+});
+
+test("formatRuntime", (): void => {
+  assert.equal(formatRuntime(70_200_000_000), "1h 57m");
+  assert.equal(formatRuntime(25_200_000_000), "42m");
+  assert.equal(formatRuntime(100), "1m");
+  assert.equal(formatRuntime(null), null);
+  assert.equal(formatRuntime(0), null);
+});
+
+test("episode labels", (): void => {
+  assert.equal(episodeCode(episode), "S1:E2");
+  assert.equal(episodeCode(item({ kind: "Episode", indexNumber: 7 })), "E7");
+  assert.equal(episodeCode(item({})), null);
+  assert.equal(cardTitle(episode), "Lost");
+  assert.equal(cardSubtitle(episode), "S1:E2 · Pilot");
+  assert.equal(cardTitle(item({})), "Alien");
+  assert.equal(cardSubtitle(item({})), "1979");
+  assert.equal(cardSubtitle(item({ productionYear: null })), "");
+});
+
+test("progressPercent prefers the server value and stays in range", (): void => {
+  const half: MediaItem = item({
+    userData: { playbackPositionTicks: 35_100_000_000, played: false, isFavorite: false, playedPercentage: null },
+  });
+  assert.equal(progressPercent(half), 50);
+  assert.equal(canResume(half), true);
+  assert.equal(canResume(item({})), false);
+  const fromServer: MediaItem = item({
+    userData: { playbackPositionTicks: 1, played: false, isFavorite: false, playedPercentage: 140 },
+  });
+  assert.equal(progressPercent(fromServer), 100);
+  assert.equal(progressPercent(item({ runTimeTicks: null })), 0);
+});
+
+test("kinds", (): void => {
+  assert.equal(isPlayable(item({})), true);
+  assert.equal(isPlayable(episode), true);
+  assert.equal(isPlayable(item({ kind: "Series" })), false);
+  assert.equal(isShownLibrary(item({ collectionType: "movies" })), true);
+  assert.equal(isShownLibrary(item({ collectionType: null })), true);
+  assert.equal(isShownLibrary(item({ collectionType: "music" })), false);
+});
+
+test("imageUrl picks the right image and escapes its parts", (): void => {
+  const server: string = "http://host:8096";
+  assert.equal(
+    imageUrl(server, item({}), "poster", 300),
+    "http://host:8096/Items/i1/Images/Primary?fillWidth=300&quality=90&tag=p1",
+  );
+  assert.equal(
+    imageUrl(server, item({}), "wide", 500),
+    "http://host:8096/Items/i1/Images/Backdrop?fillWidth=500&quality=90&tag=b1",
+  );
+  assert.equal(
+    imageUrl(server, item({ backdropImageTags: [] }), "wide", 500),
+    "http://host:8096/Items/i1/Images/Primary?fillWidth=500&quality=90&tag=p1",
+  );
+  assert.equal(imageUrl(server, item({ imageTags: {}, backdropImageTags: [] }), "poster", 300), null);
+  const hostile: string | null = imageUrl(server, item({ id: "a/b?c", imageTags: { Primary: "t&x=1" } }), "poster", 1);
+  assert.equal(hostile, "http://host:8096/Items/a%2Fb%3Fc/Images/Primary?fillWidth=1&quality=90&tag=t%26x%3D1");
+});
+
+test("tracks", (): void => {
+  const tracks: readonly Track[] = [
+    { id: 1, kind: "audio", label: "eng", selected: true },
+    { id: 1, kind: "subtitle", label: "fre", selected: false },
+  ];
+  assert.deepEqual(tracksOfKind(tracks, "subtitle"), [tracks[1]]);
+  const changed: readonly Track[] = [tracks[0]!, { ...tracks[1]!, selected: true }];
+  assert.notEqual(trackSignature(tracks), trackSignature(changed));
+  assert.equal(trackSignature(tracks), trackSignature([...tracks]));
+});
+
+test("errorMessage", (): void => {
+  assert.equal(errorMessage("Wrong user name or password."), "Wrong user name or password.");
+  assert.equal(errorMessage(new Error("boom")), "boom");
+  assert.equal(errorMessage({ odd: true }), "Something went wrong.");
+});
+
+test("imageWidth follows the screen density within bounds", (): void => {
+  assert.equal(imageWidth(300, 1), 300);
+  assert.equal(imageWidth(300, 1.5), 450);
+  assert.equal(imageWidth(300, 4), 600);
+  assert.equal(imageWidth(300, 0.5), 300);
+  assert.equal(imageWidth(300, Number.NaN), 300);
+});
+
+test("routeKey separates pages", (): void => {
+  assert.equal(routeKey({ name: "home" }), "home");
+  assert.equal(routeKey({ name: "stats" }), "stats");
+  assert.equal(routeKey({ name: "item", id: "a" }), "item:a");
+  assert.equal(routeKey({ name: "library", id: "a", title: "Movies" }), "library:a");
+  assert.notEqual(routeKey({ name: "search", term: "a" }), routeKey({ name: "search", term: "b" }));
+});
+
+test("seekTimeAt clamps to the media", (): void => {
+  assert.equal(seekTimeAt(0.5, 100), 50);
+  assert.equal(seekTimeAt(-1, 100), 0);
+  assert.equal(seekTimeAt(3, 100), 100);
+  assert.equal(seekTimeAt(0.5, 0), 0);
+  assert.equal(seekTimeAt(Number.NaN, 100), 0);
+});
+
+test("pickSpotlight prefers something in progress that has a backdrop", (): void => {
+  const plain: MediaItem = item({ id: "plain", backdropImageTags: [] });
+  const pretty: MediaItem = item({ id: "pretty" });
+  assert.deepEqual(pickSpotlight([plain, pretty], [item({ id: "new" })]), {
+    item: pretty,
+    label: "Continue watching",
+  });
+  assert.equal(pickSpotlight([plain], [pretty])?.label, "Recently added");
+  assert.equal(pickSpotlight([plain], [plain]), null);
+  assert.equal(pickSpotlight([], []), null);
+});
+
+test("watch time is shown in whole hours, grouped digits and days", (): void => {
+  const hour: number = 36_000_000_000;
+  assert.equal(ticksToHours(hour * 1234.9), 1234);
+  assert.equal(ticksToHours(0), 0);
+  assert.equal(ticksToHours(-hour), 0);
+  assert.equal(ticksToHours(Number.NaN), 0);
+  assert.equal(formatCount(1234), "1,234");
+  assert.equal(formatCount(7), "7");
+  assert.equal(formatDays(hour * 36), "1.5 days");
+  assert.equal(formatDays(hour * 24 * 1234), "1,234.0 days");
+  assert.equal(formatDays(0), "0.0 days");
+});
+
+test("sharePercent scales bars against the largest one", (): void => {
+  assert.equal(sharePercent(50, 200), 25);
+  assert.equal(sharePercent(200, 200), 100);
+  assert.equal(sharePercent(300, 200), 100);
+  assert.equal(sharePercent(5, 0), 0);
+  assert.equal(sharePercent(Number.NaN, 10), 0);
+});

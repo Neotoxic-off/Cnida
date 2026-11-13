@@ -1,0 +1,178 @@
+// Pure presentation logic. No DOM, no I/O: everything here is unit tested.
+
+import type { CardShape, MediaItem, Route, Spotlight, Track, TrackKind } from "./types.ts";
+
+const TICKS_PER_SECOND: number = 10_000_000;
+/** Library types Gellyfin does not play (no music, books, photos or live TV). */
+const HIDDEN_LIBRARIES: readonly string[] = ["music", "books", "photos", "livetv", "playlists"];
+
+export function ticksToSeconds(ticks: number): number {
+  return ticks / TICKS_PER_SECOND;
+}
+
+/** `75` → `1:15`, `3725` → `1:02:05`. Bad input reads as zero. */
+export function formatClock(seconds: number): string {
+  const total: number = Number.isFinite(seconds) && seconds > 0 ? Math.floor(seconds) : 0;
+  const hours: number = Math.floor(total / 3600);
+  const minutes: number = Math.floor((total % 3600) / 60);
+  const rest: string = String(total % 60).padStart(2, "0");
+  return hours > 0 ? `${hours}:${String(minutes).padStart(2, "0")}:${rest}` : `${minutes}:${rest}`;
+}
+
+/** Duration in ticks → `1h 57m` or `42m`; `null` when unknown. */
+export function formatRuntime(ticks: number | null): string | null {
+  if (ticks === null || ticks <= 0) {
+    return null;
+  }
+  const minutes: number = Math.max(1, Math.round(ticksToSeconds(ticks) / 60));
+  const hours: number = Math.floor(minutes / 60);
+  return hours > 0 ? `${hours}h ${minutes % 60}m` : `${minutes}m`;
+}
+
+/** `S1:E2` for episodes with known numbers. */
+export function episodeCode(item: MediaItem): string | null {
+  if (item.kind !== "Episode" || item.indexNumber === null) {
+    return null;
+  }
+  return item.parentIndexNumber === null
+    ? `E${item.indexNumber}`
+    : `S${item.parentIndexNumber}:E${item.indexNumber}`;
+}
+
+export function cardTitle(item: MediaItem): string {
+  return item.kind === "Episode" && item.seriesName !== null ? item.seriesName : item.name;
+}
+
+export function cardSubtitle(item: MediaItem): string {
+  if (item.kind === "Episode") {
+    const code: string | null = episodeCode(item);
+    return code === null ? item.name : `${code} · ${item.name}`;
+  }
+  return item.productionYear === null ? "" : String(item.productionYear);
+}
+
+/** How much of the item was watched, 0 to 100. */
+export function progressPercent(item: MediaItem): number {
+  const fromServer: number | null = item.userData.playedPercentage;
+  const runtime: number | null = item.runTimeTicks;
+  const computed: number =
+    runtime !== null && runtime > 0 ? (item.userData.playbackPositionTicks / runtime) * 100 : 0;
+  const percent: number = fromServer ?? computed;
+  return Number.isFinite(percent) ? Math.min(100, Math.max(0, percent)) : 0;
+}
+
+export function canResume(item: MediaItem): boolean {
+  return item.userData.playbackPositionTicks > 0;
+}
+
+export function isPlayable(item: MediaItem): boolean {
+  return item.kind === "Movie" || item.kind === "Episode" || item.kind === "Video";
+}
+
+export function isShownLibrary(view: MediaItem): boolean {
+  return view.collectionType === null || !HIDDEN_LIBRARIES.includes(view.collectionType);
+}
+
+/** URL of an item's image, or `null` when it has none. Wide cards prefer the backdrop. */
+export function imageUrl(
+  serverUrl: string,
+  item: MediaItem,
+  shape: CardShape,
+  width: number,
+): string | null {
+  const backdrop: string | undefined = item.backdropImageTags[0];
+  const primary: string | undefined = item.imageTags["Primary"];
+  const useBackdrop: boolean = backdrop !== undefined && (shape === "wide" || primary === undefined);
+  const tag: string | undefined = useBackdrop ? backdrop : primary;
+  if (tag === undefined) {
+    return null;
+  }
+  const type: string = useBackdrop ? "Backdrop" : "Primary";
+  const id: string = encodeURIComponent(item.id);
+  return `${serverUrl}/Items/${id}/Images/${type}?fillWidth=${width}&quality=90&tag=${encodeURIComponent(tag)}`;
+}
+
+export function tracksOfKind(tracks: readonly Track[], kind: TrackKind): readonly Track[] {
+  return tracks.filter((track: Track): boolean => track.kind === kind);
+}
+
+/** Changes whenever the set of tracks or the selection changes. */
+export function trackSignature(tracks: readonly Track[]): string {
+  return tracks
+    .map((track: Track): string => `${track.kind}:${track.id}:${track.selected}:${track.label}`)
+    .join("|");
+}
+
+export function errorMessage(error: unknown): string {
+  if (typeof error === "string") {
+    return error;
+  }
+  return error instanceof Error ? error.message : "Something went wrong.";
+}
+
+/** Image width in device pixels: sharp on dense screens, never more than twice the layout size. */
+export function imageWidth(layoutWidth: number, pixelRatio: number): number {
+  const ratio: number = Number.isFinite(pixelRatio) ? Math.min(2, Math.max(1, pixelRatio)) : 1;
+  return Math.round(layoutWidth * ratio);
+}
+
+/** Identifies a page for the navigation cache. */
+export function routeKey(route: Route): string {
+  switch (route.name) {
+    case "home":
+    case "favorites":
+    case "stats":
+      return route.name;
+    case "library":
+    case "item":
+      return `${route.name}:${route.id}`;
+    case "search":
+      return `search:${route.term}`;
+  }
+}
+
+/** Position in seconds under the pointer, given how far along the seek bar it is (0 to 1). */
+export function seekTimeAt(fraction: number, duration: number): number {
+  const safe: number = Number.isFinite(fraction) ? Math.min(1, Math.max(0, fraction)) : 0;
+  return Number.isFinite(duration) && duration > 0 ? safe * duration : 0;
+}
+
+/** The item to feature on the home page: something in progress first, else something new. */
+export function pickSpotlight(
+  resume: readonly MediaItem[],
+  recent: readonly MediaItem[],
+): Spotlight | null {
+  function hasBackdrop(item: MediaItem): boolean {
+    return item.backdropImageTags.length > 0;
+  }
+  const resumed: MediaItem | undefined = resume.find(hasBackdrop);
+  if (resumed !== undefined) {
+    return { item: resumed, label: "Continue watching" };
+  }
+  const added: MediaItem | undefined = recent.find(hasBackdrop);
+  return added === undefined ? null : { item: added, label: "Recently added" };
+}
+
+/** Whole hours in a duration given in ticks. */
+export function ticksToHours(ticks: number): number {
+  return Number.isFinite(ticks) && ticks > 0 ? Math.floor(ticksToSeconds(ticks) / 3600) : 0;
+}
+
+/** `1234` → `1,234`. */
+export function formatCount(value: number): string {
+  return Math.round(value).toLocaleString("en-US");
+}
+
+/** A duration in ticks as days with one decimal: `51.4 days`. */
+export function formatDays(ticks: number): string {
+  const days: number = Number.isFinite(ticks) && ticks > 0 ? ticksToSeconds(ticks) / 86_400 : 0;
+  return `${days.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 })} days`;
+}
+
+/** How large `value` is next to the `largest` value, 0 to 100. */
+export function sharePercent(value: number, largest: number): number {
+  if (!Number.isFinite(value) || !Number.isFinite(largest) || largest <= 0) {
+    return 0;
+  }
+  return Math.min(100, Math.max(0, (value / largest) * 100));
+}

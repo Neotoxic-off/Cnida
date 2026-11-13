@@ -1,0 +1,26 @@
+[package]
+name = "gellyfin"
+description = "A Jellyfin client for Windows. Because good media servers gel."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+gellyfin-core = { path = "../crates/core" }
+keyring = "4"
+libmpv2 = "7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["time", "sync"] }
+
+[features]
+# Always on: the UI is embedded in the binary, no dev server is involved.
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[lints]
+workspace = true
