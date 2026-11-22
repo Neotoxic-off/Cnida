@@ -72,6 +72,10 @@ pub struct AppState {
     pub watched_hours: AtomicU64,
     /// The playback in progress. Its lock also serializes starting and stopping.
     pub playback: Mutex<Option<ActivePlayback>>,
+    /// Keeps `play` calls in order while they fetch their plan; stopping never takes it.
+    pub starting: Mutex<()>,
+    /// How many stops were requested; a play that sees it change while fetching is cancelled.
+    pub stop_requests: AtomicU64,
     /// A Quick Connect sign-in waiting for the user to approve it.
     pub quick_connect: Mutex<Option<QuickConnect>>,
     /// Whether what is playing is shown on Discord.

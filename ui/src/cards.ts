@@ -12,9 +12,9 @@ function routeOf(item: MediaItem): Route {
   if (item.kind === "CollectionFolder") {
     return { name: "library", id: item.id, title: item.name };
   }
-  // A season has no page of its own: its show lists it.
+  // A season has no page of its own: its show lists it, opened on that season.
   if (item.kind === "Season" && item.seriesId !== null) {
-    return { name: "item", id: item.seriesId };
+    return { name: "item", id: item.seriesId, seasonId: item.id };
   }
   return { name: "item", id: item.id };
 }
@@ -83,7 +83,15 @@ export function itemCard(
   );
   card.type = "button";
   card.title = cardTitle(item);
-  card.addEventListener("click", (): void => context.navigate(routeOf(item)));
+  // The play badge on the artwork plays; the rest of the card opens the item's page.
+  card.addEventListener("click", (event: MouseEvent): void => {
+    const onPlay: boolean = event.target instanceof Element && event.target.closest(".artwork-play") !== null;
+    if (onPlay) {
+      context.play(item.id, true);
+    } else {
+      context.navigate(routeOf(item));
+    }
+  });
   const cell: HTMLLIElement = h("li", "rise", card);
   cell.style.setProperty("--i", String(Math.min(index, MAX_STAGGER)));
   return cell;

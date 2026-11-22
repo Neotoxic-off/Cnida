@@ -1,5 +1,6 @@
 # Downloads libmpv (third-party, GPL/LGPL) into vendor/mpv and generates the MSVC import
-# library that the Rust build links against. Run once after cloning, and again to update.
+# library that the Rust build links against. Run once after cloning. To update, change the
+# pinned release below: its name and SHA256 are on the release page of mpv-winbuild-cmake.
 #
 # Needs: Visual Studio Build Tools (dumpbin.exe, lib.exe) and tar.exe (ships with Windows 11).
 
@@ -10,13 +11,18 @@ Set-StrictMode -Version Latest
 [string]$archive = Join-Path $target 'mpv-dev.7z'
 New-Item -ItemType Directory -Force $target | Out-Null
 
-# CI passes a token: anonymous API calls from shared runners hit the rate limit.
-[hashtable]$headers = if ($env:GITHUB_TOKEN) { @{ Authorization = "Bearer $env:GITHUB_TOKEN" } } else { @{} }
-$release = Invoke-RestMethod 'https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest' -Headers $headers
-$asset = $release.assets | Where-Object { $_.name -match '^mpv-dev-x86_64-\d.*\.7z$' } | Select-Object -First 1
-if ($null -eq $asset) { throw 'No mpv-dev-x86_64 archive in the latest release.' }
-Write-Host "Downloading $($asset.name)"
-Invoke-WebRequest $asset.browser_download_url -OutFile $archive
+# The DLL ships inside the release: only this exact, verified build may go in.
+[string]$release = '20261111'
+[string]$assetName = 'mpv-dev-x86_64-20261111-git-bcde6b93cc.7z'
+[string]$expectedSha256 = '273c079b11ea5575822f972756f4c9a71149a5c10130353abeb8586738938452'
+[string]$url = "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/$release/$assetName"
+Write-Host "Downloading $assetName"
+Invoke-WebRequest $url -OutFile $archive
+[string]$actualSha256 = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($actualSha256 -ne $expectedSha256) {
+    Remove-Item $archive
+    throw "SHA256 mismatch for ${assetName}: expected $expectedSha256, got $actualSha256."
+}
 
 & "$env:SystemRoot\System32\tar.exe" -xf $archive -C $target
 if ($LASTEXITCODE -ne 0) { throw 'Cannot extract the archive.' }

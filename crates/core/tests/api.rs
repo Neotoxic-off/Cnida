@@ -154,7 +154,7 @@ async fn lists_use_the_right_routes() {
 
     assert_eq!(session.views().await.unwrap().len(), 2);
     assert_eq!(session.resume_items().await.unwrap()[0].name, "Resume");
-    assert_eq!(session.next_up().await.unwrap()[0].name, "Next");
+    assert_eq!(session.next_up(None).await.unwrap()[0].name, "Next");
     assert_eq!(session.seasons("s1").await.unwrap()[0].name, "Season1");
     let latest: Vec<MediaItem> = session.latest().await.unwrap();
     assert_eq!(latest[0].kind, ItemKind::Episode);
@@ -286,6 +286,20 @@ async fn episodes_search_and_favorites_send_their_filters() {
 }
 
 #[tokio::test]
+async fn next_up_of_one_show_sends_its_series_id() {
+    let server: MockServer = fake_server("10.10.3").await;
+    let session: Session = signed_in(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/Shows/NextUp"))
+        .and(authorized)
+        .and(query_param("seriesId", "s1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(items(&["E3"])))
+        .mount(&server)
+        .await;
+    assert_eq!(session.next_up(Some("s1")).await.unwrap()[0].name, "E3");
+}
+
+#[tokio::test]
 async fn watch_stats_ask_for_played_items_and_add_them_up() {
     let server: MockServer = fake_server("10.10.3").await;
     let session: Session = signed_in(&server).await;
@@ -369,8 +383,32 @@ async fn hostile_ids_never_reach_the_network() {
             session.episodes("s1", id).await,
             Err(ApiError::InvalidId(_))
         ));
+        assert!(matches!(
+            session.next_up(Some(id)).await,
+            Err(ApiError::InvalidId(_))
+        ));
     }
     assert_eq!(server.received_requests().await.unwrap().len(), before);
+}
+
+#[tokio::test]
+async fn hostile_server_item_id_never_reaches_a_request_path() {
+    let server: MockServer = fake_server("10.10.3").await;
+    let session: Session = signed_in(&server).await;
+    mount(
+        &server,
+        "GET",
+        "/Items/ep1",
+        json!({ "Id": "../System/Shutdown", "Name": "Pilot", "Type": "Episode" }),
+    )
+    .await;
+    let before: usize = server.received_requests().await.unwrap().len();
+    assert!(matches!(
+        session.playback_plan("ep1", true, None).await,
+        Err(ApiError::InvalidId(_))
+    ));
+    // Only the item itself was fetched.
+    assert_eq!(server.received_requests().await.unwrap().len(), before + 1);
 }
 
 async fn mount_episode(server: &MockServer, media_sources: Value) {
@@ -506,7 +544,10 @@ async fn revoked_token_and_server_errors_are_distinct() {
         .mount(&server)
         .await;
     assert_eq!(session.views().await.unwrap_err(), ApiError::Unauthorized);
-    assert_eq!(session.next_up().await.unwrap_err(), ApiError::Http(500));
+    assert_eq!(
+        session.next_up(None).await.unwrap_err(),
+        ApiError::Http(500)
+    );
     assert!(matches!(
         session.resume_items().await,
         Err(ApiError::Decode(_))

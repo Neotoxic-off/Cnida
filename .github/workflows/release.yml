@@ -8,11 +8,14 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
-permissions:
-  contents: write
+# Each job asks for what it needs; build jobs run third-party code (npm, build scripts, libmpv).
+permissions: {}
 
 jobs:
   build:
+    permissions:
+      contents: read
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -26,17 +29,17 @@ jobs:
             name: macos-arm64
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
       - name: libmpv (Windows)
         if: runner.os == 'Windows'
         run: powershell -ExecutionPolicy Bypass -File scripts\fetch-mpv.ps1
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
 
       - name: System libraries (Linux)
         if: runner.os == 'Linux'
@@ -56,6 +59,11 @@ jobs:
         run: |
           npm ci
           npm run build
+          npm run check
+          npm test
+
+      - name: Test the Rust crates
+        run: cargo test --workspace --locked
 
       - name: Build the app
         run: cargo build -p gellyfin --release --locked
@@ -68,7 +76,7 @@ jobs:
         if: runner.os != 'Windows'
         run: tar -czf gellyfin-${{ matrix.name }}.tar.gz -C target/release gellyfin
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gellyfin-${{ matrix.name }}
           path: gellyfin-${{ matrix.name }}.*
@@ -79,8 +87,11 @@ jobs:
     # Publish whatever built: one platform failing does not hold back the others.
     if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/') }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           merge-multiple: true
       - name: Publish

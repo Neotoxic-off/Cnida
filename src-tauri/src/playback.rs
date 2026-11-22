@@ -45,7 +45,11 @@ fn activity(plan: &PlaybackPlan, state: &PlayerState, now: i64, watched_hours: u
     Activity {
         title: plan.headline.clone(),
         detail: plan.detail.clone(),
-        image_url: plan.poster_url.clone(),
+        // Over plain http the poster URL would hand the server's address to Discord.
+        image_url: plan
+            .poster_url
+            .clone()
+            .filter(|url: &String| -> bool { url.starts_with("https://") }),
         paused: state.paused,
         watched_hours: (watched_hours > 0).then_some(watched_hours),
         start_unix,
@@ -156,6 +160,8 @@ pub async fn stop(slot: &mut MutexGuard<'_, Option<ActivePlayback>>, reason: Sto
 
 /// Ends the playback in progress, if any.
 pub async fn stop_active(state: &AppState) {
+    // Counted before taking the lock, so a play still fetching its plan sees it and gives up.
+    state.stop_requests.fetch_add(1, Ordering::Relaxed);
     stop(&mut state.playback.lock().await, StopReason::Stopped).await;
 }
 
@@ -171,8 +177,9 @@ pub async fn shut_down(app: &AppHandle) {
 }
 
 async fn end_session(state: &AppState) {
-    stop_active(state).await;
+    // Forgotten first: a play arriving meanwhile finds no session instead of a dying token.
     let session: Option<Session> = state.session.write().await.take();
+    stop_active(state).await;
     state.watched_hours.store(0, Ordering::Relaxed);
     if let Some(session) = session {
         if let Err(error) = session.logout().await {
@@ -240,9 +247,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn activity_clock_follows_position_and_duration() {
-        let plan: PlaybackPlan = PlaybackPlan {
+    fn plan_with_poster(poster_url: Option<&str>) -> PlaybackPlan {
+        PlaybackPlan {
             item_id: "i".to_owned(),
             media_source_id: "m".to_owned(),
             play_session_id: "p".to_owned(),
@@ -252,12 +258,36 @@ mod tests {
             title: "Lost · S1:E2 · Pilot".to_owned(),
             headline: "Lost".to_owned(),
             detail: Some("S1:E2 · Pilot".to_owned()),
-            poster_url: None,
+            poster_url: poster_url.map(str::to_owned),
             previous_id: None,
             next_id: None,
             segments: Vec::new(),
             audio_only: false,
-        };
+        }
+    }
+
+    #[test]
+    fn activity_shares_an_https_poster() {
+        let plan: PlaybackPlan =
+            plan_with_poster(Some("https://media.example/Items/i/Images/Primary"));
+        let shown: Activity = activity(&plan, &player_state(false, false), 0, 0);
+        assert_eq!(
+            shown.image_url.as_deref(),
+            Some("https://media.example/Items/i/Images/Primary")
+        );
+    }
+
+    #[test]
+    fn activity_hides_an_http_poster() {
+        let plan: PlaybackPlan =
+            plan_with_poster(Some("http://192.168.1.10:8096/Items/i/Images/Primary"));
+        let shown: Activity = activity(&plan, &player_state(false, false), 0, 0);
+        assert_eq!(shown.image_url, None);
+    }
+
+    #[test]
+    fn activity_clock_follows_position_and_duration() {
+        let plan: PlaybackPlan = plan_with_poster(None);
         let mut state: PlayerState = player_state(false, false);
         state.position = 600.9;
         state.duration = 2520.0;

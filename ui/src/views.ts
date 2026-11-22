@@ -17,6 +17,8 @@ import {
   isShownLibrary,
   personImageUrl,
   pickSpotlight,
+  firstRegularSeason,
+  seasonIndex,
   ticksToSeconds,
 } from "./format.ts";
 import { settingsView } from "./settings.ts";
@@ -77,7 +79,7 @@ function choice<T>(
 function playQueue(context: AppContext, ids: readonly string[]): void {
   const first: string | undefined = ids[0];
   if (first === undefined) {
-    context.notify("Nothing to play here.");
+    context.notify("Nothing to play here.", "info");
   } else {
     context.play(first, false, { queue: ids });
   }
@@ -361,6 +363,8 @@ function toggle(
         element.disabled = false;
       });
   }, icon(iconName), label);
+  // A stable id lets the page refresh that follows put the focus back on this button.
+  element.id = `toggle-${iconName}`;
 
   function draw(): void {
     element.setAttribute("aria-pressed", String(on));
@@ -440,7 +444,7 @@ function playTrailer(context: AppContext, item: MediaItem): void {
   const remote: string | undefined = item.remoteTrailers[0]?.url;
   const openRemote = (): void => {
     if (remote === undefined) {
-      context.notify("This trailer is not available.");
+      context.notify("This trailer is not available.", "info");
     } else {
       api.openUrl(remote).catch(fail);
     }
@@ -482,8 +486,24 @@ function episodeRow(context: AppContext, episode: MediaItem, index: number): HTM
   return cell;
 }
 
-async function seasonsBlock(context: AppContext, series: MediaItem): Promise<HTMLElement> {
-  const seasons: MediaItem[] = await api.seasons(series.id);
+/** A show's seasons, fetched once for both its Play button and its season tabs. */
+interface Show {
+  readonly series: MediaItem;
+  readonly seasons: readonly MediaItem[];
+}
+
+/** The episode a show's Play button starts: the next one up, else the very first. */
+async function seriesStart(show: Show, next: MediaItem | undefined): Promise<MediaItem | null> {
+  if (next !== undefined) {
+    return next;
+  }
+  const first: MediaItem | undefined = firstRegularSeason(show.seasons);
+  return first === undefined ? null : ((await api.episodes(show.series.id, first.id))[0] ?? null);
+}
+
+function seasonsBlock(context: AppContext, show: Show, seasonId: string | null): HTMLElement {
+  const { series, seasons }: Show = show;
+  const opened: number = seasonIndex(seasons, seasonId);
   const tabs: HTMLElement = h("div", "tabs");
   tabs.setAttribute("role", "tablist");
   const list: HTMLUListElement = h("ul", "episodes");
@@ -514,7 +534,7 @@ async function seasonsBlock(context: AppContext, series: MediaItem): Promise<HTM
     const tab: HTMLButtonElement = button("tab", (): void => select(season, tab), season.name);
     tab.setAttribute("role", "tab");
     tabs.append(tab);
-    if (index === 0) {
+    if (index === opened) {
       select(season, tab);
     }
   });
@@ -523,14 +543,27 @@ async function seasonsBlock(context: AppContext, series: MediaItem): Promise<HTM
     : h("section", "seasons", tabs, list);
 }
 
-export async function itemView(context: AppContext, itemId: string): Promise<HTMLElement> {
+export async function itemView(context: AppContext, itemId: string, seasonId: string | null): Promise<HTMLElement> {
   const [item, similar]: [MediaItem, MediaItem[]] = await Promise.all([
     api.item(itemId),
     // A page without suggestions is still a page.
     api.similar(itemId).catch((): MediaItem[] => []),
   ]);
   const actions: HTMLElement = h("div", "actions");
-  const contents: MediaItem[] = await loadContents(item);
+  const isSeries: boolean = item.kind === "Series";
+  // A show without a Play button is still a page: say why, and show the rest.
+  const missingStart: (error: unknown) => null = (error: unknown): null => {
+    context.notify(errorMessage(error));
+    return null;
+  };
+  const [contents, seasons, nextUp]: [MediaItem[], MediaItem[], MediaItem[] | null] = await Promise.all([
+    loadContents(item),
+    isSeries ? api.seasons(item.id) : Promise.resolve([]),
+    isSeries ? api.seriesNextUp(item.id).catch(missingStart) : Promise.resolve([]),
+  ]);
+  const show: Show = { series: item, seasons };
+  const start: MediaItem | null =
+    isSeries && nextUp !== null ? await seriesStart(show, nextUp[0]).catch(missingStart) : null;
   const queue: string[] = contents.filter(isPlayable).map((entry: MediaItem): string => entry.id);
   // Which file plays, for an item that exists in several versions.
   let sourceId: string | undefined = undefined;
@@ -556,6 +589,15 @@ export async function itemView(context: AppContext, itemId: string): Promise<HTM
         button("button large", (): void => context.play(item.id, false, { sourceId }), icon("rewind"), "Start over"),
       );
     }
+  } else if (start !== null) {
+    const play: HTMLButtonElement = button(
+      "button primary large",
+      (): void => context.play(start.id, true),
+      icon("play"),
+      playLabel(start),
+    );
+    play.title = `Play ${start.name}`;
+    actions.append(play);
   } else if (queue.length > 0) {
     actions.append(
       button("button primary large", (): void => playQueue(context, queue), icon("play"), "Play all"),
@@ -624,7 +666,7 @@ export async function itemView(context: AppContext, itemId: string): Promise<HTM
   );
   const page: HTMLElement = h("div", "page", detail);
   if (item.kind === "Series") {
-    page.append(await seasonsBlock(context, item));
+    page.append(seasonsBlock(context, show, seasonId ?? start?.seasonId ?? null));
   }
   if (contents.length > 0) {
     page.append(
@@ -657,7 +699,7 @@ export function buildView(context: AppContext, route: Route): Promise<HTMLElemen
     case "library":
       return libraryView(context, route.id, route.title);
     case "item":
-      return itemView(context, route.id);
+      return itemView(context, route.id, route.seasonId ?? null);
     case "person":
       return listView(
         context,

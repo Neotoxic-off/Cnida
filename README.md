@@ -47,6 +47,6 @@ Pushing a tag such as `v0.1.0` builds all three systems and publishes a release.
   system and removed when you sign out.
 - On an `http://` server the password and the token travel unencrypted: use `https://`
   outside your home network.
-- Discord Rich Presence sends the address of your server to Discord, which fetches the
-  poster from it. Turn it off in the settings, or empty `src-tauri/discord-app-id.txt` and
-  rebuild to remove it. To use your own Discord application, put its id in that file.
+- Discord Rich Presence is off until you turn it on in the settings. On an `https://`
+  server it sends the poster address, which reveals your server, to Discord; on `http://`
+  it sends no image. Empty `src-tauri/discord-app-id.txt` and rebuild to remove it. To use your own Discord application, put its id in that file.

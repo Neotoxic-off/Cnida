@@ -7,7 +7,12 @@ export interface Prefs {
   readonly subtitleLang: string;
   readonly startFullscreen: boolean;
   readonly autoplayNext: boolean;
-  readonly discord: boolean;
+  /** Named apart from the old `discord`, saved as on by default: everyone starts off once. */
+  readonly discordOptIn: boolean;
+  /** Name of the theme (layout, shapes, surfaces); see the `data-theme` rules in style.css. */
+  readonly theme: string;
+  /** Name of the colour; see the `data-colour` rules in style.css. */
+  readonly colour: string;
 }
 
 const KEY: string = "gellyfin-prefs";
@@ -16,7 +21,9 @@ const DEFAULTS: Prefs = {
   subtitleLang: "",
   startFullscreen: false,
   autoplayNext: true,
-  discord: true,
+  discordOptIn: false,
+  theme: "aurora",
+  colour: "red",
 };
 
 export function loadPrefs(): Prefs {
@@ -34,7 +41,7 @@ export function savePrefs(change: Partial<Prefs>): Prefs {
   try {
     localStorage.setItem(KEY, JSON.stringify(next));
   } catch {
-    // Not saved: the choice still holds until the app closes.
+    // Not saved: the app keeps working, and the next load reads what storage still holds.
   }
   return next;
 }

@@ -8,7 +8,8 @@ import { loginView } from "./login.ts";
 import { createPlayer, type PlayerView } from "./player.ts";
 import { loadPrefs } from "./prefs.ts";
 import { forgetStats } from "./stats.ts";
-import type { AppContext, NowPlaying, PlaybackClosed, PlayOptions, Route, SessionInfo } from "./types.ts";
+import { applySavedLook } from "./theme.ts";
+import type { AppContext, NoticeKind, NowPlaying, PlaybackClosed, PlayOptions, Route, SessionInfo } from "./types.ts";
 import { buildView, skeletonView } from "./views.ts";
 
 const TOAST_MS: number = 6000;
@@ -59,13 +60,14 @@ let shell: Shell | null = null;
 let stack: Route[] = [HOME];
 let forwardStack: Route[] = [];
 let renderToken: number = 0;
+/** Counts plays asked for, so only the latest one's answer reaches the player. */
+let playRequest: number = 0;
 let toastTimer: number = 0;
 /** The sign-in page is shown to add an account while another one is still in use. */
 let addingAccount: boolean = false;
 
-toast.append(icon("alert"), toastText);
-
-function notify(message: string): void {
+function notify(message: string, kind: NoticeKind = "error"): void {
+  toast.replaceChildren(icon(kind === "error" ? "alert" : "info"), toastText);
   toastText.textContent = message;
   toast.hidden = false;
   window.clearTimeout(toastTimer);
@@ -84,6 +86,12 @@ function forgetWatchState(): void {
   forgetStats();
 }
 
+/** Rebuilds the page on screen with fresh watch state, keeping the user's place on it. */
+function refresh(): void {
+  forgetWatchState();
+  void render(true);
+}
+
 /** Before leaving a page: remember its scroll position, and that it was already revealed. */
 function leavePage(): void {
   const cached: CachedView | undefined = cache.get(routeKey(currentRoute()));
@@ -100,8 +108,7 @@ const player: PlayerView = createPlayer(
     if (closed.error !== null) {
       notify(closed.error);
     }
-    forgetWatchState();
-    void render();
+    refresh();
   },
   notify,
   (itemId: string, queue: readonly string[]): void => play(itemId, false, { queue }),
@@ -145,11 +152,26 @@ function forward(): void {
 
 function play(itemId: string, resume: boolean, options: PlayOptions = {}): void {
   const queue: readonly string[] = options.queue ?? [];
+  const request: number = ++playRequest;
   player.open();
   api
     .play(itemId, resume, options.sourceId ?? null)
-    .then((info: NowPlaying): void => player.started(info, queue))
+    .then((info: NowPlaying | null): void => {
+      // An answer to an earlier play must not touch the player a later one opened.
+      if (request !== playRequest) {
+        return;
+      }
+      // Null: the user stopped it while it was loading.
+      if (info === null) {
+        player.close();
+      } else {
+        player.started(info, queue);
+      }
+    })
     .catch((error: unknown): void => {
+      if (request !== playRequest) {
+        return;
+      }
       player.close();
       notify(errorMessage(error));
     });
@@ -223,7 +245,7 @@ function switchAccount(index: number): void {
     .catch((error: unknown): void => notify(errorMessage(error)));
 }
 
-function createShell(info: SessionInfo): Shell {
+function createShell(): Shell {
   const search: HTMLInputElement = h("input", "input search-input");
   search.type = "search";
   search.placeholder = "Search";
@@ -244,12 +266,13 @@ function createShell(info: SessionInfo): Shell {
   const tabs: Tab[] = [tab("Home", HOME), tab("Favorites", { name: "favorites" }), tab("Stats", { name: "stats" }), tab("Settings", { name: "settings" })];
   tabsHost.replaceChildren(...tabs.map((entry: Tab): HTMLButtonElement => entry.element));
 
-  const avatar: HTMLElement = h("span", "avatar", info.userName.slice(0, 1), h("span", "status"));
-  avatar.title = info.userName;
-  sessionHost.replaceChildren(form, avatar, iconButton("logout", "Sign out", signOut));
+  sessionHost.replaceChildren(form);
 
+  const main: HTMLElement = h("main", "content");
+  // Focusable from script only: a new page takes the focus, so keyboards and screen readers follow.
+  main.tabIndex = -1;
   return {
-    main: h("main", "content"),
+    main,
     search,
     update(route: Route): void {
       for (const entry of tabs) {
@@ -269,7 +292,7 @@ function createShell(info: SessionInfo): Shell {
 
 /** Starts a session: builds its shell once. */
 function signIn(info: SessionInfo): void {
-  const created: Shell = createShell(info);
+  const created: Shell = createShell();
   // Also reached when switching accounts: nothing of the previous one may stay on screen.
   addingAccount = false;
   stack = [HOME];
@@ -291,7 +314,33 @@ function swap(main: HTMLElement, view: HTMLElement, scrollY: number): void {
   main.scrollTop = scrollY;
 }
 
-async function render(): Promise<void> {
+/** The focus left with the old page: put it on the new one instead of leaving it on the body. */
+function focusPage(main: HTMLElement): void {
+  const focused: Element | null = document.activeElement;
+  if (focused === null || focused === document.body) {
+    main.focus({ preventScroll: true });
+  }
+}
+
+/** Shows a freshly built page; a refresh keeps the scroll position and the focused control. */
+function showBuilt(main: HTMLElement, view: HTMLElement, keepPlace: boolean): void {
+  if (!keepPlace) {
+    swap(main, view, 0);
+    focusPage(main);
+    return;
+  }
+  const focused: Element | null = document.activeElement;
+  const focusedId: string = focused instanceof HTMLElement && main.contains(focused) ? focused.id : "";
+  // The same page again: its entrance must not replay.
+  view.classList.add("seen");
+  swap(main, view, main.scrollTop);
+  if (focusedId !== "") {
+    document.getElementById(focusedId)?.focus();
+  }
+}
+
+/** Shows the current route. With `keepPlace`, the page on screen stays until its rebuild is ready. */
+async function render(keepPlace: boolean = false): Promise<void> {
   const token: number = ++renderToken;
   const info: SessionInfo | null = session;
   const frame: Shell | null = shell;
@@ -308,9 +357,12 @@ async function render(): Promise<void> {
   const cached: CachedView | undefined = cache.get(key);
   if (cached !== undefined) {
     swap(main, cached.element, cached.scrollY);
+    focusPage(main);
     return;
   }
-  swap(main, skeletonView(route), 0);
+  if (!keepPlace) {
+    swap(main, skeletonView(route), 0);
+  }
   const context: AppContext = {
     session: info,
     navigate,
@@ -318,24 +370,24 @@ async function render(): Promise<void> {
     notify,
     addAccount,
     switchAccount,
-    invalidate: (): void => {
-      // Keep the page on screen; drop the others so they reload with the new state.
-      const shown: CachedView | undefined = cache.get(routeKey(currentRoute()));
-      forgetWatchState();
-      if (shown !== undefined) {
-        cache.set(routeKey(currentRoute()), shown);
-      }
-    },
+    signOut,
+    invalidate: refresh,
   };
   try {
     const view: HTMLElement = await buildView(context, route);
     // Only the latest navigation may draw: a slow earlier page must not replace it.
     if (token === renderToken) {
       cache.set(key, { element: view, scrollY: 0 });
-      swap(main, view, 0);
+      showBuilt(main, view, keepPlace);
     }
   } catch (error: unknown) {
-    if (token === renderToken) {
+    if (token !== renderToken) {
+      return;
+    }
+    // A failed refresh keeps the page the user is on, only a little out of date.
+    if (keepPlace) {
+      notify(errorMessage(error));
+    } else {
       const retry: HTMLButtonElement = button("button", (): void => void render(), "Retry");
       main.replaceChildren(
         h("div", "empty", h("p", "empty-title", "Could not load this page"), h("p", "muted", errorMessage(error)), retry),
@@ -375,8 +427,9 @@ window.addEventListener("mouseup", (event: MouseEvent): void => {
   }
 });
 
+applySavedLook();
 // The Discord switch lives in the settings of the UI: tell the app where it stands.
-api.setDiscordEnabled(loadPrefs().discord).catch((): void => undefined);
+api.setDiscordEnabled(loadPrefs().discordOptIn).catch((): void => undefined);
 
 // At launch: come back with the saved session when there is one, else show the sign-in page.
 updateHeader();

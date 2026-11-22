@@ -399,11 +399,13 @@ impl Session {
         Ok(page.items)
     }
 
-    /// The next unwatched episode of each show in progress.
-    pub async fn next_up(&self) -> Result<Vec<MediaItem>, ApiError> {
-        let page: ItemsPage = self
-            .get("/Shows/NextUp", &[("limit", "12"), ("fields", "Overview")])
-            .await?;
+    /// The next unwatched episode of each show in progress, or of one show only.
+    pub async fn next_up(&self, series_id: Option<&str>) -> Result<Vec<MediaItem>, ApiError> {
+        let mut query: Vec<(&str, &str)> = vec![("limit", "12"), ("fields", "Overview")];
+        if let Some(id) = series_id {
+            query.push(("seriesId", check_id(id)?));
+        }
+        let page: ItemsPage = self.get("/Shows/NextUp", &query).await?;
         Ok(page.items)
     }
 
@@ -515,6 +517,8 @@ impl Session {
         media_source_id: Option<&str>,
     ) -> Result<PlaybackPlan, ApiError> {
         let item: MediaItem = self.item(item_id).await?;
+        // The server's id goes into every request path and URL below.
+        check_id(&item.id)?;
         let path: String = format!("/Items/{}/PlaybackInfo", item.id);
         let request: RequestBuilder = self.request(Method::POST, &path).json(&json!({}));
         let info: PlaybackInfo = read_json(request).await?;

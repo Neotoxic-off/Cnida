@@ -46,8 +46,11 @@ fn setup(app: &mut App) -> Result<(), Box<dyn Error>> {
         session: RwLock::new(None),
         watched_hours: AtomicU64::new(0),
         playback: Mutex::new(None),
+        starting: Mutex::new(()),
+        stop_requests: AtomicU64::new(0),
         quick_connect: Mutex::new(None),
-        discord_enabled: AtomicBool::new(true),
+        // Off until the user opts in: presence shows friends what is being watched.
+        discord_enabled: AtomicBool::new(false),
     });
     Ok(())
 }

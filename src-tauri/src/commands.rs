@@ -341,10 +341,17 @@ pub async fn resume_items(state: State<'_, AppState>) -> CommandResult<Vec<Media
     session(&state).await?.resume_items().await.map_err(text)
 }
 
-/// Lists the next episodes to watch.
+/// Lists the next episodes to watch, of every show or of one.
 #[tauri::command]
-pub async fn next_up(state: State<'_, AppState>) -> CommandResult<Vec<MediaItem>> {
-    session(&state).await?.next_up().await.map_err(text)
+pub async fn next_up(
+    state: State<'_, AppState>,
+    series_id: Option<String>,
+) -> CommandResult<Vec<MediaItem>> {
+    session(&state)
+        .await?
+        .next_up(series_id.as_deref())
+        .await
+        .map_err(text)
 }
 
 /// Lists recently added items.
@@ -415,7 +422,8 @@ pub struct NowPlaying {
     poster_url: Option<String>,
 }
 
-/// Starts playing an item, replacing any playback in progress.
+/// Starts playing an item, replacing any playback in progress. `None` when a stop came in
+/// while the item was loading: the user cancelled, nothing started.
 #[tauri::command]
 pub async fn play(
     app: AppHandle,
@@ -423,14 +431,21 @@ pub async fn play(
     item_id: String,
     resume: bool,
     media_source_id: Option<String>,
-) -> CommandResult<NowPlaying> {
+) -> CommandResult<Option<NowPlaying>> {
+    let stops_at_request: u64 = state.stop_requests.load(Ordering::Relaxed);
     let session: Session = session(&state).await?;
-    let mut slot: MutexGuard<'_, Option<ActivePlayback>> = state.playback.lock().await;
-    playback::stop(&mut slot, StopReason::Replaced).await;
-    let plan: PlaybackPlan = session
+    let _starting: MutexGuard<'_, ()> = state.starting.lock().await;
+    // Fetched without the playback lock, so a stop does not wait for a slow server.
+    let fetched: Result<PlaybackPlan, ApiError> = session
         .playback_plan(&item_id, resume, media_source_id.as_deref())
-        .await
-        .map_err(text)?;
+        .await;
+    let mut slot: MutexGuard<'_, Option<ActivePlayback>> = state.playback.lock().await;
+    // A stop came in while the plan was loading: this play must not start.
+    if state.stop_requests.load(Ordering::Relaxed) != stops_at_request {
+        return Ok(None);
+    }
+    playback::stop(&mut slot, StopReason::Replaced).await;
+    let plan: PlaybackPlan = fetched.map_err(text)?;
     let now_playing: NowPlaying = NowPlaying {
         item_id: plan.item_id.clone(),
         previous_id: plan.previous_id.clone(),
@@ -447,8 +462,9 @@ pub async fn play(
     let task: JoinHandle<()> =
         tauri::async_runtime::spawn(playback::run(app, session, plan, Arc::clone(&stop)));
     *slot = Some(ActivePlayback { stop, task });
-    Ok(now_playing)
+    Ok(Some(now_playing))
 }
+
 
 /// Applies a control action to the player.
 #[tauri::command]
@@ -464,7 +480,7 @@ pub async fn player_command(state: State<'_, AppState>, action: PlayerAction) ->
 /// Ends the playback in progress.
 #[tauri::command]
 pub async fn stop_playback(state: State<'_, AppState>) -> CommandResult<()> {
-    playback::stop(&mut state.playback.lock().await, StopReason::Stopped).await;
+    playback::stop_active(&state).await;
     Ok(())
 }
 

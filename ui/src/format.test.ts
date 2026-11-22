@@ -7,6 +7,7 @@ import {
   cardTitle,
   episodeCode,
   errorMessage,
+  firstRegularSeason,
   formatClock,
   formatCount,
   formatDays,
@@ -14,10 +15,12 @@ import {
   imageUrl,
   imageWidth,
   isPlayable,
+  isUnencrypted,
   isShownLibrary,
   pickSpotlight,
   progressPercent,
   routeKey,
+  seasonIndex,
   seekTimeAt,
   sharePercent,
   ticksToHours,
@@ -67,6 +70,24 @@ const episode: MediaItem = item({
   seriesName: "Lost",
   parentIndexNumber: 1,
   indexNumber: 2,
+});
+
+const twoSeasons: MediaItem[] = [item({ id: "se1", kind: "Season" }), item({ id: "se2", kind: "Season" })];
+
+test("seasonIndex opens the season of the next episode", (): void => {
+  assert.equal(seasonIndex(twoSeasons, "se2"), 1);
+});
+
+test("seasonIndex opens the first season when the season is gone", (): void => {
+  assert.equal(seasonIndex(twoSeasons, "gone"), 0);
+});
+
+test("seasonIndex opens the first season when nothing is next up", (): void => {
+  assert.equal(seasonIndex(twoSeasons, null), 0);
+});
+
+test("seasonIndex of a show without seasons is 0", (): void => {
+  assert.equal(seasonIndex([], "se1"), 0);
 });
 
 test("formatClock", (): void => {
@@ -165,6 +186,10 @@ test("imageWidth follows the screen density within bounds", (): void => {
   assert.equal(imageWidth(300, Number.NaN), 300);
 });
 
+test("routeKey separates the seasons a show page opens on", (): void => {
+  assert.equal(routeKey({ name: "item", id: "s1", seasonId: "se2" }), "item:s1:se2");
+});
+
 test("routeKey separates pages", (): void => {
   assert.equal(routeKey({ name: "home" }), "home");
   assert.equal(routeKey({ name: "stats" }), "stats");
@@ -246,4 +271,35 @@ test("segments, queues and chapters are located by position", (): void => {
   assert.equal(chapterAt(chapters, 59), 0);
   assert.equal(chapterAt(chapters, 60), 1);
   assert.equal(chapterAt([], 5), -1);
+});
+
+test("an http address is unencrypted", (): void => {
+  assert.equal(isUnencrypted("http://192.168.1.10:8096"), true);
+});
+
+test("an address without a scheme is unencrypted", (): void => {
+  assert.equal(isUnencrypted("media.local:8096"), true);
+});
+
+test("an https address is encrypted, whatever its case and spaces", (): void => {
+  assert.equal(isUnencrypted("  HTTPS://media.example "), false);
+});
+
+test("an empty address shows no warning", (): void => {
+  assert.equal(isUnencrypted("   "), false);
+});
+
+test("firstRegularSeason skips Specials", (): void => {
+  const specials: MediaItem = item({ id: "s0", kind: "Season", indexNumber: 0 });
+  const one: MediaItem = item({ id: "s1", kind: "Season", indexNumber: 1 });
+  assert.equal(firstRegularSeason([specials, one]), one);
+});
+
+test("firstRegularSeason falls back to Specials when they are all there is", (): void => {
+  const specials: MediaItem = item({ id: "s0", kind: "Season", indexNumber: 0 });
+  assert.equal(firstRegularSeason([specials]), specials);
+});
+
+test("firstRegularSeason of a show without seasons is undefined", (): void => {
+  assert.equal(firstRegularSeason([]), undefined);
 });

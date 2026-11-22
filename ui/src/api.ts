@@ -138,6 +138,10 @@ export function nextUp(): Promise<MediaItem[]> {
   return invoke<MediaItem[]>("next_up");
 }
 
+export function seriesNextUp(seriesId: string): Promise<MediaItem[]> {
+  return invoke<MediaItem[]>("next_up", { seriesId });
+}
+
 export function latest(): Promise<MediaItem[]> {
   return invoke<MediaItem[]>("latest");
 }
@@ -162,8 +166,9 @@ export function setPlayed(itemId: string, played: boolean): Promise<UserData> {
   return invoke<UserData>("set_played", { itemId, played });
 }
 
-export function play(itemId: string, resume: boolean, mediaSourceId: string | null): Promise<NowPlaying> {
-  return invoke<NowPlaying>("play", { itemId, resume, mediaSourceId });
+/** Resolves to `null` when a stop came in while the item was loading. */
+export function play(itemId: string, resume: boolean, mediaSourceId: string | null): Promise<NowPlaying | null> {
+  return invoke<NowPlaying | null>("play", { itemId, resume, mediaSourceId });
 }
 
 export function playerCommand(action: PlayerAction): Promise<void> {

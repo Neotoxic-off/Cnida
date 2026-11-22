@@ -85,6 +85,11 @@ export function isPlayable(item: MediaItem): boolean {
   return item.kind === "Movie" || item.kind === "Episode" || item.kind === "Video" || item.kind === "Audio";
 }
 
+/** Which season tab a show opens on: the one holding `seasonId`, else the first. */
+export function seasonIndex(seasons: readonly MediaItem[], seasonId: string | null): number {
+  return Math.max(0, seasons.findIndex((season: MediaItem): boolean => season.id === seasonId));
+}
+
 export function isShownLibrary(view: MediaItem): boolean {
   return view.collectionType === null || !HIDDEN_LIBRARIES.includes(view.collectionType);
 }
@@ -140,8 +145,9 @@ export function routeKey(route: Route): string {
     case "stats":
     case "settings":
       return route.name;
-    case "library":
     case "item":
+      return route.seasonId === undefined ? `item:${route.id}` : `item:${route.id}:${route.seasonId}`;
+    case "library":
     case "person":
       return `${route.name}:${route.id}`;
     case "search":
@@ -250,4 +256,15 @@ export function personImageUrl(serverUrl: string, person: Person, width: number)
   const id: string = encodeURIComponent(person.id);
   const tag: string = encodeURIComponent(person.primaryImageTag);
   return `${serverUrl}/Items/${id}/Images/Primary?fillWidth=${width}&quality=90&tag=${tag}`;
+}
+
+/** Whether signing in to `address` sends the password in clear; the app adds http:// when no scheme is typed. */
+export function isUnencrypted(address: string): boolean {
+  const typed: string = address.trim().toLowerCase();
+  return typed !== "" && !typed.startsWith("https://");
+}
+
+/** Where a show starts: its first season that is not Specials (season 0), else the first listed. */
+export function firstRegularSeason(seasons: readonly MediaItem[]): MediaItem | undefined {
+  return seasons.find((season: MediaItem): boolean => season.indexNumber !== 0) ?? seasons[0];
 }

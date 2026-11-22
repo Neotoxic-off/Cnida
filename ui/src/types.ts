@@ -181,7 +181,8 @@ export type Route =
   | { readonly name: "favorites" }
   | { readonly name: "stats" }
   | { readonly name: "library"; readonly id: string; readonly title: string }
-  | { readonly name: "item"; readonly id: string }
+  /** `seasonId`: the season tab a show page opens on, when a season was picked. */
+  | { readonly name: "item"; readonly id: string; readonly seasonId?: string }
   | { readonly name: "search"; readonly term: string }
   | { readonly name: "person"; readonly id: string; readonly title: string }
   | { readonly name: "settings" };
@@ -208,6 +209,9 @@ export interface Spotlight {
 }
 
 /** What every view may do. */
+/** How a message reads: a failure, or a plain notice. */
+export type NoticeKind = "error" | "info";
+
 export interface AppContext {
   readonly session: SessionInfo;
   navigate(route: Route): void;
@@ -216,7 +220,10 @@ export interface AppContext {
   addAccount(): void;
   /** Switches to the saved account at `index` of the account list. */
   switchAccount(index: number): void;
-  notify(message: string): void;
+  /** Signs out of the account in use. */
+  signOut(): void;
+  /** Shows a short message; `info` for a notice that is not a failure. */
+  notify(message: string, kind?: NoticeKind): void;
   /** Watch state changed: pages kept for instant back navigation are stale. */
   invalidate(): void;
 }

@@ -94,7 +94,7 @@ export function icon(name: IconName): SVGElement {
   const svg: SVGElement = document.createElementNS(SVG_NAMESPACE, "svg") as SVGElement;
   svg.setAttribute("viewBox", "0 0 24 24");
   svg.setAttribute("aria-hidden", "true");
-  svg.setAttribute("class", "icon");
+  svg.setAttribute("class", `icon icon-${name}`);
   const path: SVGElement = document.createElementNS(SVG_NAMESPACE, "path") as SVGElement;
   path.setAttribute("d", ICON_PATHS[name]);
   svg.append(path);

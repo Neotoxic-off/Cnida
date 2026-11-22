@@ -2,7 +2,7 @@
 
 import * as api from "./api.ts";
 import { button, h } from "./dom.ts";
-import { errorMessage } from "./format.ts";
+import { errorMessage, isUnencrypted } from "./format.ts";
 import type { SessionInfo } from "./types.ts";
 
 interface Field {
@@ -39,6 +39,13 @@ export function loginView(
   const password: Field = field("Password", "password", "password", "current-password", "");
   address.input.required = true;
   user.input.required = true;
+  const plainText: HTMLElement = h("p", "field-note", "Not encrypted: your password and token travel in clear text. Use https:// when you can.");
+  plainText.hidden = true;
+  plainText.id = "address-note";
+  address.input.setAttribute("aria-describedby", plainText.id);
+  address.input.addEventListener("input", (): void => {
+    plainText.hidden = !isUnencrypted(address.input.value);
+  });
 
   const error: HTMLElement = h("p", "form-error");
   error.setAttribute("role", "alert");
@@ -103,6 +110,7 @@ export function loginView(
     "login-card",
     h("div", "login-head", h("span", "logo", "G"), h("h1", "", "Sign in to Jellyfin")),
     address.label,
+    plainText,
     user.label,
     password.label,
     error,

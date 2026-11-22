@@ -163,7 +163,12 @@ export function createPlayer(
   }
 
   function stop(): void {
-    root.classList.add("loading");
+    // Still loading: nothing to wait for, the backend drops the play when its answer comes.
+    if (now === null) {
+      hide();
+    } else {
+      root.classList.add("loading");
+    }
     api.stopPlayback().catch((error: unknown): void => notify(errorMessage(error)));
   }
 
@@ -589,6 +594,14 @@ export function createPlayer(
   surface.addEventListener("dblclick", (): void => setFullscreen(!fullscreen));
   root.addEventListener("mousemove", wake);
   document.addEventListener("keydown", onKey);
+  // A mouse click must not leave focus on a button, or the arrow keys would stop seeking.
+  // Keyboard users keep their focus; sliders keep it too, so a drag still ends with its change.
+  root.addEventListener("pointerup", (event: PointerEvent): void => {
+    const focused: Element | null = document.activeElement;
+    if (event.pointerType === "mouse" && focused instanceof HTMLButtonElement && root.contains(focused)) {
+      focused.blur();
+    }
+  });
 
   root.replaceChildren(
     surface,
