@@ -68,12 +68,13 @@ jobs:
         run: cargo test --workspace --locked
 
       # The storage tests use the real Secret Service, which a Linux runner does not run:
-      # start an unlocked gnome-keyring in a private D-Bus session for them.
+      # start an unlocked gnome-keyring in a private D-Bus session for them. An empty password
+      # leaves no usable "login" collection (the API then waits for a prompt): use a throwaway one.
       - name: Test the Rust crates (Linux)
         if: runner.os == 'Linux'
         run: |
           dbus-run-session -- sh -ec '
-            printf "" | gnome-keyring-daemon --unlock --components=secrets
+            printf "ci-only" | gnome-keyring-daemon --daemonize --unlock --components=secrets
             cargo test --workspace --locked
           '
 
