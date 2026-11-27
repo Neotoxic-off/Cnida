@@ -2,5 +2,9 @@
 /ui/node_modules
 /ui/static/js
 /src-tauri/gen
+# Android signing keys live only in GitHub secrets
+*.jks
+*.keystore
+keystore.properties
 # Third-party binaries, fetched by scripts/fetch-mpv.ps1
 /vendor/mpv

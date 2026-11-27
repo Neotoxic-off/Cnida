@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  arrowTarget,
   canResume,
   cardSubtitle,
   cardTitle,
@@ -115,6 +116,22 @@ test("episode labels", (): void => {
   assert.equal(cardTitle(item({})), "Alien");
   assert.equal(cardSubtitle(item({})), "1979");
   assert.equal(cardSubtitle(item({ productionYear: null })), "");
+});
+
+test("a season card names its show above the season", (): void => {
+  const season: MediaItem = item({ kind: "Season", name: "Season 17", seriesName: "South Park", seriesId: "s9" });
+  assert.equal(cardTitle(season), "South Park");
+  assert.equal(cardSubtitle(season), "Season 17");
+  assert.equal(cardTitle(item({ kind: "Season", name: "Season 2" })), "Season 2");
+});
+
+test("imageUrl falls back to the show's poster, else to nothing", (): void => {
+  const bare: Partial<MediaItem> = { kind: "Season", imageTags: {}, backdropImageTags: [] };
+  assert.equal(
+    imageUrl("http://host", item({ ...bare, seriesId: "s/9" }), "poster", 300),
+    "http://host/Items/s%2F9/Images/Primary?fillWidth=300&quality=90",
+  );
+  assert.equal(imageUrl("http://host", item(bare), "poster", 300), null);
 });
 
 test("progressPercent prefers the server value and stays in range", (): void => {
@@ -303,3 +320,22 @@ test("firstRegularSeason falls back to Specials when they are all there is", ():
 test("firstRegularSeason of a show without seasons is undefined", (): void => {
   assert.equal(firstRegularSeason([]), undefined);
 });
+
+const ARROW_CASES: readonly (readonly [string, number, number, number | null])[] = [
+  ["ArrowDown", 0, 3, 1],
+  ["ArrowRight", 2, 3, 0],
+  ["ArrowUp", 0, 3, 2],
+  ["ArrowLeft", 2, 3, 1],
+  ["Home", 2, 3, 0],
+  ["End", 0, 3, 2],
+  ["ArrowDown", -1, 3, 0],
+  ["ArrowUp", -1, 3, 2],
+  ["Enter", 1, 3, null],
+  ["ArrowDown", 0, 0, null],
+];
+
+for (const [key, index, count, expected] of ARROW_CASES) {
+  test(`arrowTarget moves ${key} from ${index} of ${count} to ${String(expected)}`, (): void => {
+    assert.equal(arrowTarget(key, index, count), expected);
+  });
+}

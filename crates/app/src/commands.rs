@@ -4,18 +4,24 @@ use std::fmt::Display;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use gellyfin_core::models::{
+use cnida_core::models::{
     ItemsPage, LibraryFilters, LibraryQuery, MediaItem, PlaybackPlan, QuickConnect, Segment,
     SessionInfo, UserData, WatchStats,
 };
-use gellyfin_core::{ApiError, SavedSession, Server, Session};
-use serde::{Deserialize, Serialize};
+use cnida_core::{ApiError, SavedSession, Server, Session};
+#[cfg(desktop)]
+use serde::Deserialize;
+use serde::Serialize;
 use tauri::async_runtime::JoinHandle;
-use tauri::{AppHandle, State, WebviewWindow};
+#[cfg(desktop)]
+use tauri::WebviewWindow;
+use tauri::{AppHandle, State};
 use tokio::sync::MutexGuard;
 
 use crate::playback;
-use crate::player::PlayerAction;
+#[cfg(mobile)]
+use crate::player::PlayerState;
+use crate::player::{self, PlayerAction};
 use crate::state::{ActivePlayback, AppState, StopReason, StopSignal};
 use crate::storage;
 
@@ -64,7 +70,6 @@ async fn adopt(state: &AppState, session: Session, remember: bool) -> SessionInf
         storage::remember(storage::ACCOUNT, session.to_saved());
     }
     playback::stop_active(state).await;
-    state.watched_hours.store(0, Ordering::Relaxed);
     *state.session.write().await = Some(session);
     info
 }
@@ -74,14 +79,18 @@ async fn adopt(state: &AppState, session: Session, remember: bool) -> SessionInf
 pub async fn quick_connect_start(state: State<'_, AppState>) -> CommandResult<String> {
     let server: Option<Server> = state.server.lock().await.clone();
     let server: Server = server.ok_or_else(|| "Connect to a server first.".to_owned())?;
-    let pending: QuickConnect = server.quick_connect_start().await.map_err(
-        |error: ApiError| -> String {
-            match error {
-                ApiError::Unauthorized => "Quick Connect is turned off on this server.".to_owned(),
-                other => text(other),
-            }
-        },
-    )?;
+    let pending: QuickConnect =
+        server
+            .quick_connect_start()
+            .await
+            .map_err(|error: ApiError| -> String {
+                match error {
+                    ApiError::Unauthorized => {
+                        "Quick Connect is turned off on this server.".to_owned()
+                    }
+                    other => text(other),
+                }
+            })?;
     let code: String = pending.code.clone();
     *state.quick_connect.lock().await = Some(pending);
     Ok(code)
@@ -154,7 +163,10 @@ pub async fn accounts() -> CommandResult<Vec<AccountInfo>> {
 /// Switches to the saved account at `index` of [`accounts`]. The account left behind
 /// stays signed in on its server, ready to switch back to.
 #[tauri::command]
-pub async fn switch_account(state: State<'_, AppState>, index: usize) -> CommandResult<SessionInfo> {
+pub async fn switch_account(
+    state: State<'_, AppState>,
+    index: usize,
+) -> CommandResult<SessionInfo> {
     let mut saved: Vec<SavedSession> = storage::load_all(storage::ACCOUNT);
     if index == 0 || index >= saved.len() {
         return Err("This account is no longer saved.".to_owned());
@@ -169,7 +181,10 @@ pub async fn switch_account(state: State<'_, AppState>, index: usize) -> Command
 /// Stops playback, signs out and forgets the account in use. When another account is
 /// saved, it takes over and is returned.
 #[tauri::command]
-pub async fn logout(app: AppHandle, state: State<'_, AppState>) -> CommandResult<Option<SessionInfo>> {
+pub async fn logout(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> CommandResult<Option<SessionInfo>> {
     playback::sign_out(&app).await;
     let mut saved: Vec<SavedSession> = storage::load_all(storage::ACCOUNT);
     if !saved.is_empty() {
@@ -251,7 +266,11 @@ pub async fn children(
     state: State<'_, AppState>,
     parent_id: String,
 ) -> CommandResult<Vec<MediaItem>> {
-    session(&state).await?.children(&parent_id).await.map_err(text)
+    session(&state)
+        .await?
+        .children(&parent_id)
+        .await
+        .map_err(text)
 }
 
 /// Lists the entries of a playlist.
@@ -270,7 +289,11 @@ pub async fn shuffled(
     state: State<'_, AppState>,
     parent_id: String,
 ) -> CommandResult<Vec<MediaItem>> {
-    session(&state).await?.shuffled(&parent_id).await.map_err(text)
+    session(&state)
+        .await?
+        .shuffled(&parent_id)
+        .await
+        .map_err(text)
 }
 
 /// Lists what a person worked on.
@@ -301,10 +324,7 @@ pub async fn item(state: State<'_, AppState>, item_id: String) -> CommandResult<
 
 /// Lists items that resemble an item.
 #[tauri::command]
-pub async fn similar(
-    state: State<'_, AppState>,
-    item_id: String,
-) -> CommandResult<Vec<MediaItem>> {
+pub async fn similar(state: State<'_, AppState>, item_id: String) -> CommandResult<Vec<MediaItem>> {
     session(&state).await?.similar(&item_id).await.map_err(text)
 }
 
@@ -372,14 +392,10 @@ pub async fn favorites(state: State<'_, AppState>) -> CommandResult<Vec<MediaIte
     session(&state).await?.favorites().await.map_err(text)
 }
 
-/// Adds up what the user has watched, and remembers the total for Rich Presence.
+/// Adds up what the user has watched.
 #[tauri::command]
 pub async fn watch_stats(state: State<'_, AppState>) -> CommandResult<WatchStats> {
-    let stats: WatchStats = session(&state).await?.watch_stats().await.map_err(text)?;
-    state
-        .watched_hours
-        .store(stats.total_hours(), Ordering::Relaxed);
-    Ok(stats)
+    session(&state).await?.watch_stats().await.map_err(text)
 }
 
 /// Marks or unmarks a favorite.
@@ -420,6 +436,7 @@ pub struct NowPlaying {
     segments: Vec<Segment>,
     audio_only: bool,
     poster_url: Option<String>,
+    series_id: Option<String>,
 }
 
 /// Starts playing an item, replacing any playback in progress. `None` when a stop came in
@@ -453,6 +470,7 @@ pub async fn play(
         segments: plan.segments.clone(),
         audio_only: plan.audio_only,
         poster_url: plan.poster_url.clone(),
+        series_id: plan.series_id.clone(),
     };
     state
         .player
@@ -465,14 +483,13 @@ pub async fn play(
     Ok(Some(now_playing))
 }
 
-
 /// Applies a control action to the player.
 #[tauri::command]
 pub async fn player_command(state: State<'_, AppState>, action: PlayerAction) -> CommandResult<()> {
     state
         .player
         .apply(action)
-        .map_err(|error: libmpv2::Error| -> String {
+        .map_err(|error: player::Error| -> String {
             format!("The player refused this action ({error}).")
         })
 }
@@ -484,7 +501,21 @@ pub async fn stop_playback(state: State<'_, AppState>) -> CommandResult<()> {
     Ok(())
 }
 
+/// Whether the app runs on a phone or tablet, where the UI plays video itself.
+#[tauri::command]
+pub fn is_mobile() -> bool {
+    cfg!(mobile)
+}
+
+/// Keeps the state the `<video>` element of the UI reports, for progress and the controls.
+#[cfg(mobile)]
+#[tauri::command]
+pub fn video_state(app_state: State<'_, AppState>, state: PlayerState) {
+    app_state.player.report_state(state);
+}
+
 /// What the buttons of the in-app title bar can do to the window.
+#[cfg(desktop)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum WindowAction {
@@ -497,6 +528,7 @@ pub enum WindowAction {
 }
 
 /// Applies a title bar button.
+#[cfg(desktop)]
 #[tauri::command]
 pub async fn window_action(window: WebviewWindow, action: WindowAction) -> CommandResult<()> {
     match action {
@@ -509,12 +541,13 @@ pub async fn window_action(window: WebviewWindow, action: WindowAction) -> Comma
 }
 
 /// Enters or leaves fullscreen.
+#[cfg(desktop)]
 #[tauri::command]
 pub async fn set_fullscreen(window: WebviewWindow, fullscreen: bool) -> CommandResult<()> {
     window.set_fullscreen(fullscreen).map_err(text)
 }
 
-#[cfg(test)]
+#[cfg(all(test, desktop))]
 mod tests {
     use super::*;
 

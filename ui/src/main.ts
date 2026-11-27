@@ -1,7 +1,7 @@
 // Application shell: header bar, navigation with an instant-back cache, player wiring.
 
 import * as api from "./api.ts";
-import { draggable, windowControls } from "./chrome.ts";
+import { draggable, isMobile, windowControls } from "./chrome.ts";
 import { button, h, icon, iconButton } from "./dom.ts";
 import { errorMessage, routeKey } from "./format.ts";
 import { loginView } from "./login.ts";
@@ -12,7 +12,14 @@ import { applySavedLook } from "./theme.ts";
 import type { AppContext, NoticeKind, NowPlaying, PlaybackClosed, PlayOptions, Route, SessionInfo } from "./types.ts";
 import { buildView, skeletonView } from "./views.ts";
 
+// First, before anything is built: the header and the player differ on a phone.
+if (await api.isMobile()) {
+  document.documentElement.dataset["mobile"] = "";
+}
+
 const TOAST_MS: number = 6000;
+/** How long typing must pause before the search runs. */
+const SEARCH_DELAY_MS: number = 300;
 const HOME: Route = { name: "home" };
 const MOUSE_BACK_BUTTON: number = 3;
 const MOUSE_FORWARD_BUTTON: number = 4;
@@ -63,11 +70,17 @@ let renderToken: number = 0;
 /** Counts plays asked for, so only the latest one's answer reaches the player. */
 let playRequest: number = 0;
 let toastTimer: number = 0;
+let searchTimer: number = 0;
 /** The sign-in page is shown to add an account while another one is still in use. */
 let addingAccount: boolean = false;
 
 function notify(message: string, kind: NoticeKind = "error"): void {
-  toast.replaceChildren(icon(kind === "error" ? "alert" : "info"), toastText);
+  const dismiss: HTMLButtonElement = iconButton("close", "Dismiss", (): void => {
+    toast.hidden = true;
+  });
+  toast.replaceChildren(icon(kind === "error" ? "alert" : "info"), toastText, dismiss);
+  // Only errors interrupt a screen reader; information waits its turn.
+  toast.setAttribute("role", kind === "error" ? "alert" : "status");
   toastText.textContent = message;
   toast.hidden = false;
   window.clearTimeout(toastTimer);
@@ -118,7 +131,11 @@ function navigate(route: Route): void {
   if (routeKey(route) === routeKey(currentRoute())) {
     return;
   }
-  leavePage();
+  if (route.name === "search" && currentRoute().name === "search") {
+    cache.delete(routeKey(currentRoute()));
+  } else {
+    leavePage();
+  }
   forwardStack = [];
   if (route.name === "home") {
     stack = [HOME];
@@ -249,15 +266,24 @@ function createShell(): Shell {
   const search: HTMLInputElement = h("input", "input search-input");
   search.type = "search";
   search.placeholder = "Search";
-  search.setAttribute("aria-label", "Search movies and shows");
+  search.setAttribute("aria-label", "Search the library");
   const form: HTMLFormElement = h("form", "search", icon("search"), search, h("kbd", "kbd", "/"));
   form.setAttribute("role", "search");
-  form.addEventListener("submit", (event: SubmitEvent): void => {
-    event.preventDefault();
+  function searchNow(): void {
+    window.clearTimeout(searchTimer);
     const term: string = search.value.trim();
     if (term !== "") {
       navigate({ name: "search", term });
     }
+  }
+  form.addEventListener("submit", (event: SubmitEvent): void => {
+    event.preventDefault();
+    searchNow();
+  });
+  // Results follow the typing, once it pauses: one request per word, not per key.
+  search.addEventListener("input", (): void => {
+    window.clearTimeout(searchTimer);
+    searchTimer = window.setTimeout(searchNow, SEARCH_DELAY_MS);
   });
 
   function tab(label: string, route: Route): Tab {
@@ -388,9 +414,16 @@ async function render(keepPlace: boolean = false): Promise<void> {
     if (keepPlace) {
       notify(errorMessage(error));
     } else {
-      const retry: HTMLButtonElement = button("button", (): void => void render(), "Retry");
+      const retry: HTMLButtonElement = button("button primary", (): void => void render(), "Retry");
+      const leave: HTMLButtonElement | null = stack.length > 1 ? button("button", back, "Back") : null;
       main.replaceChildren(
-        h("div", "empty", h("p", "empty-title", "Could not load this page"), h("p", "muted", errorMessage(error)), retry),
+        h(
+          "div",
+          "empty",
+          h("p", "empty-title", "Could not load this page"),
+          h("p", "muted", errorMessage(error)),
+          h("div", "actions", retry, leave),
+        ),
       );
     }
   }
@@ -429,7 +462,9 @@ window.addEventListener("mouseup", (event: MouseEvent): void => {
 
 applySavedLook();
 // The Discord switch lives in the settings of the UI: tell the app where it stands.
-api.setDiscordEnabled(loadPrefs().discordOptIn).catch((): void => undefined);
+if (!isMobile()) {
+  api.setDiscordEnabled(loadPrefs().discordOptIn).catch((): void => undefined);
+}
 
 // At launch: come back with the saved session when there is one, else show the sign-in page.
 updateHeader();

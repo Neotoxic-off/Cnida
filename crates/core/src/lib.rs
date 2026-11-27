@@ -1,4 +1,4 @@
-//! Gellyfin core: typed Jellyfin API client and playback logic. No UI, no native player.
+//! Cnida core: typed Jellyfin API client and playback logic. No UI, no native player.
 
 pub mod client;
 pub mod error;

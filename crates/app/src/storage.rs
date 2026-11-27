@@ -1,9 +1,83 @@
 //! Keeps the session across launches, in the Windows Credential Manager (encrypted by
 //! Windows for the current user). The password is never stored: only the access token.
 
-use gellyfin_core::SavedSession;
+use cnida_core::SavedSession;
+
+#[cfg(mobile)]
+use self::memory_keyring as keyring;
 use keyring::Entry;
 
+/// Stands in for the `keyring` crate on Android and iOS, which keyring 4 does not support
+/// out of the box.
+/// shortcut: sessions live only until the app exits, so every launch asks for a sign-in;
+/// move to a keystore-backed store (Android Keystore, iOS Keychain) before shipping mobile.
+#[cfg(mobile)]
+mod memory_keyring {
+    use std::collections::BTreeMap;
+    use std::fmt::{self, Display, Formatter};
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    static CREDENTIALS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+    /// The only failure of a memory store: nothing saved under that name.
+    #[derive(Debug)]
+    pub enum Error {
+        /// No credential under that name.
+        NoEntry,
+    }
+
+    impl Display for Error {
+        fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+            formatter.write_str("no saved credential")
+        }
+    }
+
+    /// Same shape as `keyring::Result`.
+    pub type Result<T> = std::result::Result<T, Error>;
+
+    /// One named credential.
+    pub struct Entry {
+        account: String,
+    }
+
+    impl Entry {
+        /// The credential named `account`; one app, so the service is implied.
+        pub fn new(_service: &str, account: &str) -> Result<Entry> {
+            Ok(Entry {
+                account: account.to_owned(),
+            })
+        }
+
+        /// The saved text.
+        pub fn get_password(&self) -> Result<String> {
+            credentials()
+                .get(&self.account)
+                .cloned()
+                .ok_or(Error::NoEntry)
+        }
+
+        /// Saves `password`, replacing what was there.
+        pub fn set_password(&self, password: &str) -> Result<()> {
+            credentials().insert(self.account.clone(), password.to_owned());
+            Ok(())
+        }
+
+        /// Removes the credential.
+        pub fn delete_credential(&self) -> Result<()> {
+            credentials()
+                .remove(&self.account)
+                .map(drop)
+                .ok_or(Error::NoEntry)
+        }
+    }
+
+    fn credentials() -> MutexGuard<'static, BTreeMap<String, String>> {
+        // A panic while holding the lock leaves whole entries behind: still usable.
+        CREDENTIALS.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+// The app's former name: saved sign-ins live under it, so it stays.
 const SERVICE: &str = "Gellyfin";
 /// The credential under which the session of the app is kept. Development builds use their
 /// own, so that testing never replaces or removes the session of the installed app.
@@ -67,9 +141,11 @@ fn read(account: &str) -> keyring::Result<String> {
 pub fn load(account: &str) -> Option<SavedSession> {
     let json: String = match read(account) {
         Ok(json) => json,
-        Err(keyring::Error::NoEntry) => return None,
         Err(error) => {
-            eprintln!("gellyfin: cannot read the saved session: {error}");
+            // On mobile the stand-in store has no other error: one arm covers both builds.
+            if !matches!(error, keyring::Error::NoEntry) {
+                eprintln!("cnida: cannot read the saved session: {error}");
+            }
             return None;
         }
     };
@@ -77,7 +153,7 @@ pub fn load(account: &str) -> Option<SavedSession> {
         Ok(saved) => Some(saved),
         Err(error) => {
             // Written by another version, or damaged: useless, so remove it.
-            eprintln!("gellyfin: the saved session is unreadable: {error}");
+            eprintln!("cnida: the saved session is unreadable: {error}");
             clear(account);
             None
         }
@@ -90,12 +166,12 @@ pub fn save(account: &str, saved: &SavedSession) {
         Ok(json) => Entry::new(SERVICE, account)
             .and_then(|entry: Entry| -> keyring::Result<()> { entry.set_password(&json) }),
         Err(error) => {
-            eprintln!("gellyfin: cannot encode the session: {error}");
+            eprintln!("cnida: cannot encode the session: {error}");
             return;
         }
     };
     if let Err(error) = stored {
-        eprintln!("gellyfin: cannot save the session: {error}");
+        eprintln!("cnida: cannot save the session: {error}");
     }
 }
 
@@ -103,9 +179,10 @@ pub fn save(account: &str, saved: &SavedSession) {
 pub fn clear(account: &str) {
     let removed: keyring::Result<()> = Entry::new(SERVICE, account)
         .and_then(|entry: Entry| -> keyring::Result<()> { entry.delete_credential() });
-    match removed {
-        Ok(()) | Err(keyring::Error::NoEntry) => {}
-        Err(error) => eprintln!("gellyfin: cannot remove the saved session: {error}"),
+    if let Err(error) = removed {
+        if !matches!(error, keyring::Error::NoEntry) {
+            eprintln!("cnida: cannot remove the saved session: {error}");
+        }
     }
 }
 

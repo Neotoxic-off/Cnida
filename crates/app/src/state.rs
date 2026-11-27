@@ -3,8 +3,8 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
-use gellyfin_core::models::QuickConnect;
-use gellyfin_core::{Device, Server, Session};
+use cnida_core::models::QuickConnect;
+use cnida_core::{Device, Server, Session};
 use tauri::async_runtime::JoinHandle;
 use tokio::sync::{Mutex, RwLock};
 
@@ -68,8 +68,6 @@ pub struct AppState {
     pub server: Mutex<Option<Server>>,
     /// The signed-in session.
     pub session: RwLock<Option<Session>>,
-    /// Whole hours the user has watched, for Rich Presence; zero until the stats were loaded.
-    pub watched_hours: AtomicU64,
     /// The playback in progress. Its lock also serializes starting and stopping.
     pub playback: Mutex<Option<ActivePlayback>>,
     /// Keeps `play` calls in order while they fetch their plan; stopping never takes it.

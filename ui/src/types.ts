@@ -120,6 +120,8 @@ export interface NowPlaying {
   readonly segments: readonly Segment[];
   readonly audioOnly: boolean;
   readonly posterUrl: string | null;
+  /** The show an episode belongs to; `null` for a movie or music. */
+  readonly seriesId: string | null;
 }
 
 export interface AccountInfo {
@@ -168,6 +170,23 @@ export type PlayerAction =
   | { readonly type: "setSubPos"; readonly position: number }
   | { readonly type: "selectAudio"; readonly id: number }
   | { readonly type: "selectSubtitle"; readonly id: number | null };
+
+/** Mobile only: what the `<video>` element plays, sent by the backend after `play`. */
+export interface VideoLoad {
+  readonly url: string;
+  readonly startSeconds: number;
+  readonly hls: boolean;
+  readonly subtitles: readonly VideoSubtitle[];
+}
+
+export interface VideoSubtitle {
+  readonly url: string;
+  readonly title: string;
+  readonly language: string | null;
+}
+
+/** Mobile only: what the backend asks the `<video>` element to do. */
+export type VideoAction = PlayerAction | { readonly type: "pause" } | { readonly type: "stop" };
 
 export interface PlaybackClosed {
   readonly itemId: string;

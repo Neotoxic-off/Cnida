@@ -2,7 +2,7 @@
 
 import * as api from "./api.ts";
 import { artwork, cards, emptyState, fadeImage, grid, row, skeletonCards } from "./cards.ts";
-import { button, h, icon, type IconName } from "./dom.ts";
+import { arrowNavigation, button, h, icon, iconButton, type IconName } from "./dom.ts";
 import {
   canResume,
   cardSubtitle,
@@ -73,6 +73,11 @@ function choice<T>(
     onChange(chosen === undefined ? null : chosen[0]);
   });
   return select;
+}
+
+/** Shows `value` as the picked entry of a `choice` select; `null` picks the first, "all" entry. */
+function showChoice<T>(select: HTMLSelectElement, options: readonly (readonly [T, string])[], value: T | null): void {
+  select.selectedIndex = options.findIndex((option: readonly [T, string]): boolean => option[0] === value) + 1;
 }
 
 /** Starts playing `ids` in order, from the first one. */
@@ -159,11 +164,12 @@ export async function homeView(context: AppContext): Promise<HTMLElement> {
     "div",
     "page home",
     featured === null ? null : spotlight(context, featured),
-    statLine(context),
-    row(context, "My Media", libraries.filter(isShownLibrary), "wide"),
+    // What the user was watching comes first, as in Jellyfin.
     row(context, "Continue watching", resume, "wide"),
     row(context, "Next up", next, "wide"),
+    row(context, "My Media", libraries.filter(isShownLibrary), "wide"),
     row(context, "Recently added", recent, "poster"),
+    statLine(context),
   );
   if (page.childElementCount === 0) {
     page.append(emptyState("Nothing here yet", "This server has no video library you can access."));
@@ -171,18 +177,24 @@ export async function homeView(context: AppContext): Promise<HTMLElement> {
   return page;
 }
 
+const DEFAULT_QUERY: LibraryQuery = { sort: "name", unwatched: false, genre: null, year: null, minRating: null };
+
+/** Sort and filters per library, kept while the app runs: watching something rebuilds the page. */
+const libraryQueries: Map<string, LibraryQuery> = new Map<string, LibraryQuery>();
+
 export async function libraryView(
   context: AppContext,
   libraryId: string,
   title: string,
 ): Promise<HTMLElement> {
-  let query: LibraryQuery = { sort: "name", unwatched: false, genre: null, year: null, minRating: null };
+  let query: LibraryQuery = libraryQueries.get(libraryId) ?? DEFAULT_QUERY;
   let paging: IntersectionObserver | null = null;
   const count: HTMLElement = h("span", "count", "");
   const body: HTMLElement = h("div", "library-body");
 
   function reload(next: LibraryQuery): void {
     query = next;
+    libraryQueries.set(libraryId, next);
     load().catch((error: unknown): void => context.notify(errorMessage(error)));
   }
 
@@ -203,30 +215,39 @@ export async function libraryView(
     reload({ ...query, unwatched: !query.unwatched });
     unwatched.setAttribute("aria-pressed", String(query.unwatched));
   }, "Unwatched");
-  unwatched.setAttribute("aria-pressed", "false");
+  // A library opened again shows the sort and filters it was left with.
+  sort.selectedIndex = SORTS.findIndex((entry: readonly [LibrarySort, string]): boolean => entry[0] === query.sort);
+  unwatched.setAttribute("aria-pressed", String(query.unwatched));
 
   const [filters]: [LibraryFilters, void] = await Promise.all([
     // A library that cannot list its genres can still be browsed.
     api.libraryFilters(libraryId).catch((): LibraryFilters => ({ genres: [], years: [] })),
     load(),
   ]);
-  const genre: HTMLSelectElement = choice(
-    "Genre",
-    "All genres",
-    filters.genres.map((name: string): readonly [string, string] => [name, name]),
-    (value: string | null): void => reload({ ...query, genre: value }),
+  const genres: (readonly [string, string])[] = filters.genres.map(
+    (name: string): readonly [string, string] => [name, name],
   );
-  const year: HTMLSelectElement = choice(
-    "Year",
-    "All years",
-    [...filters.years]
-      .sort((a: number, b: number): number => b - a)
-      .map((value: number): readonly [number, string] => [value, String(value)]),
-    (value: number | null): void => reload({ ...query, year: value }),
+  const genre: HTMLSelectElement = choice("Genre", "All genres", genres, (value: string | null): void =>
+    reload({ ...query, genre: value }),
+  );
+  const years: (readonly [number, string])[] = [...filters.years]
+    .sort((a: number, b: number): number => b - a)
+    .map((value: number): readonly [number, string] => [value, String(value)]);
+  const year: HTMLSelectElement = choice("Year", "All years", years, (value: number | null): void =>
+    reload({ ...query, year: value }),
   );
   const rating: HTMLSelectElement = choice("Rating", "Any rating", RATINGS, (value: number | null): void =>
     reload({ ...query, minRating: value }),
   );
+  // A genre or year saved earlier may be gone from the library: drop it instead of filtering on it unseen.
+  const keptGenre: string | null = query.genre !== null && filters.genres.includes(query.genre) ? query.genre : null;
+  const keptYear: number | null = query.year !== null && filters.years.includes(query.year) ? query.year : null;
+  if (keptGenre !== query.genre || keptYear !== query.year) {
+    reload({ ...query, genre: keptGenre, year: keptYear });
+  }
+  showChoice(genre, genres, query.genre);
+  showChoice(year, years, query.year);
+  showChoice(rating, RATINGS, query.minRating);
   genre.hidden = filters.genres.length === 0;
   year.hidden = filters.years.length === 0;
   return h(
@@ -466,6 +487,28 @@ function playTrailer(context: AppContext, item: MediaItem): void {
     .catch(fail);
 }
 
+/** Marks one episode watched or not, without opening it. */
+function watchedButton(context: AppContext, episode: MediaItem): HTMLButtonElement {
+  const watched: boolean = episode.userData.played;
+  const element: HTMLButtonElement = iconButton(
+    "check",
+    watched ? `Mark ${episode.name} unwatched` : `Mark ${episode.name} watched`,
+    (): void => {
+      element.disabled = true;
+      api
+        .setPlayed(episode.id, !watched)
+        // The refresh redraws the row with the server's answer.
+        .then((): void => context.invalidate())
+        .catch((error: unknown): void => {
+          element.disabled = false;
+          context.notify(errorMessage(error));
+        });
+    },
+  );
+  element.setAttribute("aria-pressed", String(watched));
+  return element;
+}
+
 function episodeRow(context: AppContext, episode: MediaItem, index: number): HTMLLIElement {
   const row: HTMLButtonElement = button(
     "episode",
@@ -481,7 +524,11 @@ function episodeRow(context: AppContext, episode: MediaItem, index: number): HTM
     ),
   );
   row.title = `Play ${episode.name}`;
-  const cell: HTMLLIElement = h("li", "rise", row);
+  const details: HTMLButtonElement = iconButton("info", `Details of ${episode.name}`, (): void =>
+    context.navigate({ name: "item", id: episode.id }),
+  );
+  const actions: HTMLElement = h("span", "episode-actions", watchedButton(context, episode), details);
+  const cell: HTMLLIElement = h("li", "rise episode-cell", row, actions);
   cell.style.setProperty("--i", String(Math.min(index, 14)));
   return cell;
 }
@@ -501,18 +548,25 @@ async function seriesStart(show: Show, next: MediaItem | undefined): Promise<Med
   return first === undefined ? null : ((await api.episodes(show.series.id, first.id))[0] ?? null);
 }
 
+/** The season tab last opened per show, kept while the app runs: watching or marking rebuilds the page. */
+const openedSeasons: Map<string, string> = new Map<string, string>();
+
 function seasonsBlock(context: AppContext, show: Show, seasonId: string | null): HTMLElement {
   const { series, seasons }: Show = show;
   const opened: number = seasonIndex(seasons, seasonId);
   const tabs: HTMLElement = h("div", "tabs");
   tabs.setAttribute("role", "tablist");
+  arrowNavigation(tabs);
   const list: HTMLUListElement = h("ul", "episodes");
   let request: number = 0;
 
   function select(season: MediaItem, tab: HTMLButtonElement): void {
     for (const other of tabs.children) {
       other.setAttribute("aria-selected", String(other === tab));
+      // Tab reaches the selected season only; the arrow keys move between seasons.
+      other.setAttribute("tabindex", other === tab ? "0" : "-1");
     }
+    openedSeasons.set(series.id, season.id);
     const current: number = ++request;
     list.replaceChildren(
       ...Array.from({ length: 4 }, (): HTMLLIElement => h("li", "episode-skeleton skeleton")),
@@ -666,7 +720,7 @@ export async function itemView(context: AppContext, itemId: string, seasonId: st
   );
   const page: HTMLElement = h("div", "page", detail);
   if (item.kind === "Series") {
-    page.append(seasonsBlock(context, show, seasonId ?? start?.seasonId ?? null));
+    page.append(seasonsBlock(context, show, seasonId ?? openedSeasons.get(item.id) ?? start?.seasonId ?? null));
   }
   if (contents.length > 0) {
     page.append(

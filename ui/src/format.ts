@@ -3,7 +3,7 @@
 import type { CardShape, Chapter, MediaItem, Person, Route, Segment, Spotlight, Track, TrackKind } from "./types.ts";
 
 const TICKS_PER_SECOND: number = 10_000_000;
-/** Library types Gellyfin does not play (no books, photos or live TV). */
+/** Library types Cnida does not play (no books, photos or live TV). */
 const HIDDEN_LIBRARIES: readonly string[] = ["books", "photos", "livetv"];
 /** Codes video files use for the same language. */
 const LANGUAGE_CODES: readonly (readonly string[])[] = [
@@ -52,14 +52,22 @@ export function episodeCode(item: MediaItem): string | null {
     : `S${item.parentIndexNumber}:E${item.indexNumber}`;
 }
 
+/** Episodes and seasons are known by their show: "Season 17" alone says nothing. */
+function belongsToShow(item: MediaItem): boolean {
+  return (item.kind === "Episode" || item.kind === "Season") && item.seriesName !== null;
+}
+
 export function cardTitle(item: MediaItem): string {
-  return item.kind === "Episode" && item.seriesName !== null ? item.seriesName : item.name;
+  return belongsToShow(item) && item.seriesName !== null ? item.seriesName : item.name;
 }
 
 export function cardSubtitle(item: MediaItem): string {
   if (item.kind === "Episode") {
     const code: string | null = episodeCode(item);
     return code === null ? item.name : `${code} · ${item.name}`;
+  }
+  if (belongsToShow(item)) {
+    return item.name;
   }
   if (item.kind === "MusicAlbum" || item.kind === "Audio") {
     return item.albumArtist ?? "";
@@ -106,7 +114,10 @@ export function imageUrl(
   const useBackdrop: boolean = backdrop !== undefined && (shape === "wide" || primary === undefined);
   const tag: string | undefined = useBackdrop ? backdrop : primary;
   if (tag === undefined) {
-    return null;
+    // A season or an episode without a picture of its own wears its show's poster.
+    return item.seriesId === null
+      ? null
+      : `${serverUrl}/Items/${encodeURIComponent(item.seriesId)}/Images/Primary?fillWidth=${width}&quality=90`;
   }
   const type: string = useBackdrop ? "Backdrop" : "Primary";
   const id: string = encodeURIComponent(item.id);
@@ -267,4 +278,26 @@ export function isUnencrypted(address: string): boolean {
 /** Where a show starts: its first season that is not Specials (season 0), else the first listed. */
 export function firstRegularSeason(seasons: readonly MediaItem[]): MediaItem | undefined {
   return seasons.find((season: MediaItem): boolean => season.indexNumber !== 0) ?? seasons[0];
+}
+
+/** Where an arrow, Home or End key moves the focus in a list of `count` items; `null` for other keys. */
+export function arrowTarget(key: string, index: number, count: number): number | null {
+  if (count === 0) {
+    return null;
+  }
+  switch (key) {
+    case "ArrowDown":
+    case "ArrowRight":
+      return (index + 1) % count;
+    case "ArrowUp":
+    case "ArrowLeft":
+      // With nothing focused yet, going back starts from the end.
+      return index < 0 ? count - 1 : (index - 1 + count) % count;
+    case "Home":
+      return 0;
+    case "End":
+      return count - 1;
+    default:
+      return null;
+  }
 }

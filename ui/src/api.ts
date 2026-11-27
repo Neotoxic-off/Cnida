@@ -12,6 +12,8 @@ import type {
   PlayerState,
   SessionInfo,
   UserData,
+  VideoAction,
+  VideoLoad,
   WatchStats,
   WindowAction,
 } from "./types.ts";
@@ -181,6 +183,29 @@ export function stopPlayback(): Promise<void> {
 
 export function setFullscreen(fullscreen: boolean): Promise<void> {
   return invoke<void>("set_fullscreen", { fullscreen });
+}
+
+export function isMobile(): Promise<boolean> {
+  return invoke<boolean>("is_mobile");
+}
+
+/** Mobile only: the state of the `<video>` element, which the backend relays as `player-state`. */
+export function videoState(state: PlayerState): Promise<void> {
+  return invoke<void>("video_state", { state });
+}
+
+export function onVideoLoad(handler: (load: VideoLoad) => void): Promise<() => void> {
+  return window.__TAURI__.event.listen<VideoLoad>(
+    "video-load",
+    (event: TauriEvent<VideoLoad>): void => handler(event.payload),
+  );
+}
+
+export function onVideoAction(handler: (action: VideoAction) => void): Promise<() => void> {
+  return window.__TAURI__.event.listen<VideoAction>(
+    "video-action",
+    (event: TauriEvent<VideoAction>): void => handler(event.payload),
+  );
 }
 
 export function windowAction(action: WindowAction): Promise<void> {

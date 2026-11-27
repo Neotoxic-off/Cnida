@@ -29,7 +29,7 @@ impl fmt::Display for ApiError {
             ApiError::InvalidUrl(url) => write!(formatter, "Invalid server address: {url}"),
             ApiError::UnsupportedServer(version) => write!(
                 formatter,
-                "Jellyfin {version} is too old. Gellyfin needs Jellyfin 10.9 or newer."
+                "Jellyfin {version} is too old. Cnida needs Jellyfin 10.9 or newer."
             ),
             ApiError::InvalidId(id) => write!(formatter, "Invalid identifier: {id}"),
             ApiError::Network(reason) => write!(formatter, "Cannot reach the server: {reason}"),

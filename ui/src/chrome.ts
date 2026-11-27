@@ -4,9 +4,17 @@ import * as api from "./api.ts";
 import { h, iconButton } from "./dom.ts";
 import type { WindowAction } from "./types.ts";
 
+/** Whether the app runs on a phone or tablet: main.ts sets it at startup. */
+export function isMobile(): boolean {
+  return document.documentElement.dataset["mobile"] !== undefined;
+}
+
 /** Lets the user move the window by dragging `element` (and maximize it by double-click). */
 export function draggable<T extends HTMLElement>(element: T): T {
-  element.setAttribute("data-tauri-drag-region", "");
+  // A phone app fills the screen: there is no window to move.
+  if (!isMobile()) {
+    element.setAttribute("data-tauri-drag-region", "");
+  }
   return element;
 }
 

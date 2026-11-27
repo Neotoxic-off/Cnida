@@ -1,8 +1,8 @@
 // The player overlay: controls drawn over the video that libmpv renders under the page.
 
 import * as api from "./api.ts";
-import { draggable, windowControls } from "./chrome.ts";
-import { button, h, icon, iconButton, setIcon, type IconName } from "./dom.ts";
+import { draggable, isMobile, windowControls } from "./chrome.ts";
+import { arrowNavigation, button, h, icon, iconButton, setIcon, type IconName } from "./dom.ts";
 import {
   activeSegment,
   chapterAt,
@@ -14,7 +14,7 @@ import {
   tracksOfKind,
   trackToSelect,
 } from "./format.ts";
-import { loadPrefs, savePrefs, type Prefs } from "./prefs.ts";
+import { languagesFor, loadPrefs, savePrefs, withShowLanguage, type Languages } from "./prefs.ts";
 import type {
   Chapter,
   NowPlaying,
@@ -25,6 +25,7 @@ import type {
   Track,
   TrackKind,
 } from "./types.ts";
+import { createVideo, setVideoFullscreen } from "./video.ts";
 
 const HIDE_CONTROLS_AFTER_MS: number = 3000;
 const SEEK_STEP_SECONDS: number = 10;
@@ -67,10 +68,15 @@ function createMenu(iconName: IconName, label: string): Menu {
   panel.hidden = true;
   const list: HTMLElement = h("div", "menu-list");
   panel.append(list);
+  arrowNavigation(list);
 
   function setOpen(open: boolean): void {
     panel.hidden = !open;
     trigger.setAttribute("aria-expanded", String(open));
+    if (open) {
+      // The keyboard starts on the current choice.
+      (list.querySelector<HTMLButtonElement>('[aria-checked="true"]') ?? list.querySelector("button"))?.focus();
+    }
   }
 
   const trigger: HTMLButtonElement = iconButton(iconName, label, (): void => setOpen(panel.hidden));
@@ -157,6 +163,8 @@ export function createPlayer(
   let markKey: string = "";
   let hideTimer: number = 0;
   let countdownTimer: number = 0;
+  // Mobile has no libmpv: the page plays the video itself.
+  const video: HTMLVideoElement | null = isMobile() ? createVideo(notify) : null;
 
   function send(action: PlayerAction): void {
     api.playerCommand(action).catch((error: unknown): void => notify(errorMessage(error)));
@@ -172,10 +180,31 @@ export function createPlayer(
     api.stopPlayback().catch((error: unknown): void => notify(errorMessage(error)));
   }
 
-  function setFullscreen(next: boolean): void {
+  function showFullscreen(next: boolean): void {
     fullscreen = next;
     setIcon(fullscreenButton, next ? "exitFullscreen" : "fullscreen", next ? "Exit fullscreen (F)" : "Fullscreen (F)");
-    api.setFullscreen(next).catch((error: unknown): void => notify(errorMessage(error)));
+  }
+
+  function setFullscreen(next: boolean): void {
+    showFullscreen(next);
+    const request: Promise<void> = video === null ? api.setFullscreen(next) : setVideoFullscreen(root, video, next);
+    request.catch((error: unknown): void => notify(errorMessage(error)));
+  }
+
+  /** The system can leave fullscreen on its own (back gesture, the iPhone's video controls). */
+  function syncFullscreen(): void {
+    if (fullscreen && !document.fullscreenElement) {
+      showFullscreen(false);
+    }
+  }
+
+  function toggleControls(): void {
+    if (root.classList.contains("idle")) {
+      wake();
+    } else {
+      window.clearTimeout(hideTimer);
+      root.classList.add("idle");
+    }
   }
 
   /** Briefly shows what a shortcut or a click on the video just did. */
@@ -360,9 +389,8 @@ export function createPlayer(
         label: track.label,
         selected: track.selected,
         choose: (): void => {
-          // A choice made here is the one to make again for the next file.
           if (track.lang !== null) {
-            savePrefs(kind === "audio" ? { audioLang: track.lang } : { subtitleLang: track.lang });
+            rememberForShow(kind === "audio" ? { audioLang: track.lang } : { subtitleLang: track.lang });
           }
           send(kind === "audio" ? { type: "selectAudio", id: track.id } : { type: "selectSubtitle", id: track.id });
         },
@@ -370,9 +398,17 @@ export function createPlayer(
     );
   }
 
+  /** A choice made in an episode is made again for the rest of its show; a movie's stays with it. */
+  function rememberForShow(choice: Partial<Languages>): void {
+    const seriesId: string | null = now?.seriesId ?? null;
+    if (seriesId !== null) {
+      savePrefs(withShowLanguage(loadPrefs(), seriesId, choice));
+    }
+  }
+
   /** Picks the audio and subtitles the user prefers, once per set of tracks. */
   function applyPreferences(tracks: readonly Track[]): void {
-    const prefs: Prefs = loadPrefs();
+    const prefs: Languages = languagesFor(loadPrefs(), now?.seriesId ?? null);
     const wantedAudio: Track | null = trackToSelect(tracks, "audio", prefs.audioLang);
     if (wantedAudio !== null) {
       send({ type: "selectAudio", id: wantedAudio.id });
@@ -482,7 +518,7 @@ export function createPlayer(
         label: "Off",
         selected: !subtitleItems.some((item: MenuItem): boolean => item.selected),
         choose: (): void => {
-          savePrefs({ subtitleLang: "off" });
+          rememberForShow({ subtitleLang: "off" });
           send({ type: "selectSubtitle", id: null });
         },
       };
@@ -577,7 +613,8 @@ export function createPlayer(
     seeking = false;
     send({ type: "seek", seconds: Number(seek.value) });
   });
-  seekWrap.addEventListener("mousemove", (event: MouseEvent): void => {
+  // Pointer, not mouse: a finger dragging the seek bar moves the tip too.
+  seekWrap.addEventListener("pointermove", (event: PointerEvent): void => {
     const box: DOMRect = seek.getBoundingClientRect();
     const fraction: number = box.width > 0 ? (event.clientX - box.left) / box.width : 0;
     seekTip.textContent = formatClock(seekTimeAt(fraction, Number(seek.max)));
@@ -590,9 +627,21 @@ export function createPlayer(
       send({ type: "toggleMute" });
     }
   });
-  surface.addEventListener("click", togglePause);
   surface.addEventListener("dblclick", (): void => setFullscreen(!fullscreen));
-  root.addEventListener("mousemove", wake);
+  if (video === null) {
+    surface.addEventListener("click", togglePause);
+    root.addEventListener("mousemove", wake);
+  } else {
+    // Touch has no hover: a tap on the picture shows or hides the controls, one on them keeps them.
+    surface.addEventListener("click", toggleControls);
+    root.addEventListener("pointerdown", (event: PointerEvent): void => {
+      if (event.target !== surface) {
+        wake();
+      }
+    });
+    document.addEventListener("fullscreenchange", syncFullscreen);
+    video.addEventListener("webkitendfullscreen", syncFullscreen);
+  }
   document.addEventListener("keydown", onKey);
   // A mouse click must not leave focus on a button, or the arrow keys would stop seeking.
   // Keyboard users keep their focus; sliders keep it too, so a drag still ends with its change.
@@ -604,6 +653,7 @@ export function createPlayer(
   });
 
   root.replaceChildren(
+    ...(video === null ? [] : [video]),
     surface,
     cover,
     status,
@@ -691,7 +741,8 @@ export function createPlayer(
       if (info.posterUrl !== null) {
         cover.src = info.posterUrl;
       }
-      if (loadPrefs().startFullscreen && !fullscreen && !info.audioOnly) {
+      // Mobile browsers only allow fullscreen from a tap: the setting is desktop only.
+      if (loadPrefs().startFullscreen && !fullscreen && !info.audioOnly && video === null) {
         setFullscreen(true);
       }
     },

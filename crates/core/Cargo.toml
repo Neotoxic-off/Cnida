@@ -1,6 +1,6 @@
 [package]
-name = "gellyfin-core"
-description = "Typed Jellyfin API client and playback logic for Gellyfin."
+name = "cnida-core"
+description = "Typed Jellyfin API client and playback logic for Cnida."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

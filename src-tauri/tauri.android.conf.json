@@ -1,0 +1,7 @@
+{
+  "app": {
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' http: https: data:; style-src 'self'; script-src 'self'; connect-src ipc: http://ipc.localhost http: https:; media-src 'self' http: https: blob:; worker-src 'self' blob:"
+    }
+  }
+}

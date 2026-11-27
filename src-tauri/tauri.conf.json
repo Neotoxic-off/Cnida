@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Gellyfin",
+  "productName": "Cnida",
   "version": "0.1.0",
   "identifier": "dev.gellyfin.app",
   "build": {
@@ -11,7 +11,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Gellyfin",
+        "title": "Cnida",
         "width": 1280,
         "height": 800,
         "minWidth": 880,

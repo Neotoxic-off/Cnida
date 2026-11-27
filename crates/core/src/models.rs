@@ -45,7 +45,7 @@ pub struct SessionInfo {
     pub user_name: String,
 }
 
-/// The item types Gellyfin handles. Everything else is `Other`.
+/// The item types Cnida handles. Everything else is `Other`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 pub enum ItemKind {
     /// A film.
@@ -226,7 +226,10 @@ pub struct LibraryQuery {
 
 /// What a library can be filtered by.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
-#[serde(default, rename_all(deserialize = "PascalCase", serialize = "camelCase"))]
+#[serde(
+    default,
+    rename_all(deserialize = "PascalCase", serialize = "camelCase")
+)]
 pub struct LibraryFilters {
     /// Genre names present in the library.
     pub genres: Vec<String>,
@@ -375,11 +378,6 @@ impl WatchStats {
         stats.longest.truncate(WatchStats::TOP_MOVIES);
         stats
     }
-
-    /// Whole hours watched.
-    pub fn total_hours(&self) -> u64 {
-        (ticks_to_seconds(self.total_ticks) / 3600.0) as u64
-    }
 }
 
 /// A subtitle file that lives outside the video container.
@@ -402,8 +400,12 @@ pub struct PlaybackPlan {
     pub media_source_id: String,
     /// Server-side identifier of this playback.
     pub play_session_id: String,
-    /// URL of the original file, streamed without transcoding.
+    /// URL of the stream: the original file, or for a web player maybe a server transcode.
     pub stream_url: String,
+    /// Whether `stream_url` is an HLS playlist.
+    pub hls: bool,
+    /// Whether the server transcodes, as opposed to sending the original file.
+    pub transcoding: bool,
     /// Subtitle files to load next to the stream.
     pub external_subtitles: Vec<ExternalSubtitle>,
     /// Where to start, in seconds.
@@ -424,6 +426,8 @@ pub struct PlaybackPlan {
     pub segments: Vec<Segment>,
     /// Whether this is music: nothing to show but a cover.
     pub audio_only: bool,
+    /// The show an episode belongs to, so choices made for it can follow the whole show.
+    pub series_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -479,6 +483,13 @@ pub(crate) struct PlaybackInfo {
 #[serde(rename_all = "PascalCase")]
 pub(crate) struct MediaSource {
     pub id: String,
+    /// Whether the device profile sent with the request can play the file as it is.
+    #[serde(default)]
+    pub supports_direct_play: bool,
+    /// Path of the server's transcode for that profile, when it needs one.
+    pub transcoding_url: Option<String>,
+    /// `hls` or `http`, for `transcoding_url`.
+    pub transcoding_sub_protocol: Option<String>,
     #[serde(default)]
     pub media_streams: Vec<MediaStream>,
 }
@@ -555,7 +566,7 @@ mod tests {
         assert_eq!((stats.movie_count, stats.episode_count), (3, 2));
         assert_eq!(ticks_to_seconds(stats.movie_ticks), 5.0 * 3600.0);
         assert_eq!(ticks_to_seconds(stats.episode_ticks), 1.5 * 3600.0);
-        assert_eq!(stats.total_hours(), 6);
+        assert_eq!(ticks_to_seconds(stats.total_ticks), 6.5 * 3600.0);
         let genres: Vec<(&str, u32)> = stats
             .genres
             .iter()
@@ -573,7 +584,7 @@ mod tests {
     #[test]
     fn watch_stats_of_nothing_are_zero() {
         let stats: WatchStats = WatchStats::from_items(Vec::new());
-        assert_eq!(stats.total_hours(), 0);
+        assert_eq!(stats.total_ticks, 0);
         assert!(stats.genres.is_empty() && stats.longest.is_empty());
     }
 

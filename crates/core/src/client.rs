@@ -17,7 +17,16 @@ use crate::models::{
     UserData, WatchStats,
 };
 
-const CLIENT_NAME: &str = "Gellyfin";
+/// Where a player fetches the media from.
+struct PlayableStream {
+    url: String,
+    /// Whether `url` is an HLS playlist.
+    hls: bool,
+    /// Whether the server converts the file on the fly instead of sending the original.
+    transcoding: bool,
+}
+
+const CLIENT_NAME: &str = "Cnida";
 const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The per-user routes this client calls (`/UserViews`, `/UserItems/...`) appeared in 10.9.
 const MIN_SERVER_VERSION: (u32, u32) = (10, 9);
@@ -32,6 +41,7 @@ const PLAYABLE_TYPES: &str = "Movie,Episode,Video,Audio";
 pub struct Device {
     id: String,
     name: String,
+    web_player: bool,
 }
 
 impl Device {
@@ -48,8 +58,25 @@ impl Device {
             name
         };
         Device {
+            // The app's former name: servers tie the access token to this id, so it stays.
             id: format!("gellyfin-{}", name.to_ascii_lowercase()),
             name,
+            web_player: false,
+        }
+    }
+
+    /// The same device under another id. The id goes inside a quoted header: pass only ASCII
+    /// letters, digits, `-` and `_`.
+    pub fn with_id(self, id: String) -> Device {
+        Device { id, ..self }
+    }
+
+    /// The same device, playing in a web view (`<video>`) instead of an embedded player:
+    /// it gets streams a browser can decode, with the token in the URL.
+    pub fn with_web_player(self) -> Device {
+        Device {
+            web_player: true,
+            ..self
         }
     }
 
@@ -156,6 +183,7 @@ impl Server {
             http: self.http.clone(),
             base: self.base.clone(),
             authorization: self.device.authorization(Some(&auth.access_token)),
+            web_player: self.device.web_player,
             token: auth.access_token,
             user_id: auth.user.id,
             info: SessionInfo {
@@ -190,6 +218,7 @@ pub struct Session {
     http: reqwest::Client,
     base: String,
     authorization: String,
+    web_player: bool,
     token: String,
     user_id: String,
     info: SessionInfo,
@@ -222,6 +251,7 @@ impl Session {
         let session: Session = Session {
             http: http_client()?,
             authorization: device.authorization(Some(&saved.token)),
+            web_player: device.web_player,
             token: saved.token,
             user_id: saved.user_id,
             info: SessionInfo {
@@ -520,7 +550,12 @@ impl Session {
         // The server's id goes into every request path and URL below.
         check_id(&item.id)?;
         let path: String = format!("/Items/{}/PlaybackInfo", item.id);
-        let request: RequestBuilder = self.request(Method::POST, &path).json(&json!({}));
+        let body: Value = if self.web_player {
+            json!({ "DeviceProfile": web_device_profile() })
+        } else {
+            json!({})
+        };
+        let request: RequestBuilder = self.request(Method::POST, &path).json(&body);
         let info: PlaybackInfo = read_json(request).await?;
         let mut sources = info.media_sources.into_iter();
         let source: MediaSource = match media_source_id {
@@ -538,13 +573,19 @@ impl Session {
             .filter_map(|stream| {
                 let codec: &str = stream.codec.as_deref()?;
                 let safe: bool = codec.chars().all(|c| c.is_ascii_alphanumeric());
-                // Jellyfin names the SubRip codec "subrip" but serves it as "srt".
-                let format: &str = if codec == "subrip" { "srt" } else { codec };
+                // Jellyfin names the SubRip codec "subrip" but serves it as "srt". A web view
+                // only reads WebVTT, which the server converts to.
+                let format: &str = match codec {
+                    _ if self.web_player => "vtt",
+                    "subrip" => "srt",
+                    _ => codec,
+                };
+                let url: String = format!(
+                    "{}/Videos/{}/{}/Subtitles/{}/Stream.{format}",
+                    self.base, item.id, source.id, stream.index
+                );
                 safe.then(|| ExternalSubtitle {
-                    url: format!(
-                        "{}/Videos/{}/{}/Subtitles/{}/Stream.{format}",
-                        self.base, item.id, source.id, stream.index
-                    ),
+                    url: self.web_player_url(url),
                     title: stream
                         .display_title
                         .clone()
@@ -598,14 +639,18 @@ impl Session {
                 self.base
             )
         });
-        let (previous_id, next_id): (Option<String>, Option<String>) =
-            self.neighbours(&item).await;
+        let (previous_id, next_id): (Option<String>, Option<String>) = self.neighbours(&item).await;
         let segments: Vec<Segment> = if audio_only {
             Vec::new()
         } else {
             self.segments(&item.id).await
         };
         let route: &str = if audio_only { "Audio" } else { "Videos" };
+        let static_url: String = format!(
+            "{}/{route}/{}/stream?static=true&mediaSourceId={}",
+            self.base, item.id, source.id
+        );
+        let stream: PlayableStream = self.playable_stream(static_url, &source)?;
         Ok(PlaybackPlan {
             headline,
             detail,
@@ -614,10 +659,10 @@ impl Session {
             next_id,
             segments,
             audio_only,
-            stream_url: format!(
-                "{}/{route}/{}/stream?static=true&mediaSourceId={}",
-                self.base, item.id, source.id
-            ),
+            series_id: item.series_id.clone(),
+            stream_url: stream.url,
+            hls: stream.hls,
+            transcoding: stream.transcoding,
             item_id: item.id,
             media_source_id: source.id,
             play_session_id: info.play_session_id.unwrap_or_default(),
@@ -647,7 +692,7 @@ impl Session {
             "PositionTicks": seconds_to_ticks(position_seconds),
             "IsPaused": paused,
             "CanSeek": true,
-            "PlayMethod": "DirectPlay",
+            "PlayMethod": if plan.transcoding { "Transcode" } else { "DirectPlay" },
         });
         expect_success(self.request(Method::POST, path).json(&body)).await
     }
@@ -655,6 +700,48 @@ impl Session {
     /// Revokes the access token on the server.
     pub async fn logout(&self) -> Result<(), ApiError> {
         expect_success(self.request(Method::POST, "/Sessions/Logout")).await
+    }
+
+    /// The stream to play. The embedded player plays the original file; a web view plays it
+    /// only when the server says it can, otherwise the server's transcode.
+    fn playable_stream(
+        &self,
+        static_url: String,
+        source: &MediaSource,
+    ) -> Result<PlayableStream, ApiError> {
+        let original = |url: String| -> PlayableStream {
+            PlayableStream {
+                url,
+                hls: false,
+                transcoding: false,
+            }
+        };
+        if !self.web_player {
+            return Ok(original(static_url));
+        }
+        if source.supports_direct_play {
+            return Ok(original(self.web_player_url(static_url)));
+        }
+        // Only a path on this server: a full URL from the server is never followed.
+        let transcoding_path: &str = source
+            .transcoding_url
+            .as_deref()
+            .filter(|path: &&str| path.starts_with('/') && !path.starts_with("//"))
+            .ok_or(ApiError::NotPlayable)?;
+        Ok(PlayableStream {
+            url: format!("{}{transcoding_path}", self.base),
+            hls: source.transcoding_sub_protocol.as_deref() == Some("hls"),
+            transcoding: true,
+        })
+    }
+
+    /// A web view cannot send the token in a header, so it goes in the URL.
+    fn web_player_url(&self, url: String) -> String {
+        if !self.web_player {
+            return url;
+        }
+        let separator: char = if url.contains('?') { '&' } else { '?' };
+        format!("{url}{separator}api_key={}", self.token)
     }
 
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
@@ -671,6 +758,28 @@ impl Session {
     ) -> Result<T, ApiError> {
         read_json(self.request(Method::GET, path).query(query)).await
     }
+}
+
+/// What a web view can play, in the shape of jellyfin-web's `browserDeviceProfile.js`.
+fn web_device_profile() -> Value {
+    json!({
+        "DirectPlayProfiles": [
+            { "Type": "Video", "Container": "mp4,m4v", "VideoCodec": "h264,hevc,av1",
+              "AudioCodec": "aac,mp3,opus,flac" },
+            { "Type": "Video", "Container": "webm", "VideoCodec": "vp9,av1",
+              "AudioCodec": "opus,vorbis" },
+            { "Type": "Audio", "Container": "mp3,flac,opus,ogg,webm" },
+            { "Type": "Audio", "Container": "m4a,mp4", "AudioCodec": "aac,alac" }
+        ],
+        "TranscodingProfiles": [
+            { "Type": "Video", "Context": "Streaming", "Protocol": "hls", "Container": "ts",
+              "VideoCodec": "h264", "AudioCodec": "aac", "MaxAudioChannels": "2",
+              "MinSegments": "1" },
+            { "Type": "Audio", "Context": "Streaming", "Protocol": "http", "Container": "mp3",
+              "AudioCodec": "mp3", "MaxAudioChannels": "2" }
+        ],
+        "SubtitleProfiles": [{ "Format": "vtt", "Method": "External" }]
+    })
 }
 
 fn http_client() -> Result<reqwest::Client, ApiError> {
@@ -837,7 +946,7 @@ mod tests {
         assert_eq!(device.id, "gellyfin-neospc2");
         assert_eq!(Device::from_host_name("").name, "Windows");
         let header: String = device.authorization(Some("tok"));
-        assert!(header.starts_with("MediaBrowser Client=\"Gellyfin\""));
+        assert!(header.starts_with("MediaBrowser Client=\"Cnida\""));
         assert!(header.ends_with("Token=\"tok\""));
         assert!(!device.authorization(None).contains("Token"));
     }

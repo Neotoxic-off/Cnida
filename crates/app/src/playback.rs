@@ -4,8 +4,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use gellyfin_core::models::PlaybackPlan;
-use gellyfin_core::{PlaybackEvent, Session};
+use cnida_core::models::PlaybackPlan;
+use cnida_core::{PlaybackEvent, Session};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::MutexGuard;
@@ -40,7 +40,7 @@ fn outcome(state: &PlayerState, tick: u32, loaded: bool, stop_requested: bool) -
 }
 
 /// What Discord should show for `plan` in the player state `state` at Unix time `now`.
-fn activity(plan: &PlaybackPlan, state: &PlayerState, now: i64, watched_hours: u64) -> Activity {
+fn activity(plan: &PlaybackPlan, state: &PlayerState, now: i64) -> Activity {
     let start_unix: i64 = now - state.position as i64;
     Activity {
         title: plan.headline.clone(),
@@ -51,7 +51,6 @@ fn activity(plan: &PlaybackPlan, state: &PlayerState, now: i64, watched_hours: u
             .clone()
             .filter(|url: &String| -> bool { url.starts_with("https://") }),
         paused: state.paused,
-        watched_hours: (watched_hours > 0).then_some(watched_hours),
         start_unix,
         end_unix: start_unix + state.duration as i64,
     }
@@ -90,8 +89,7 @@ pub async fn run(app: AppHandle, session: Session, plan: PlaybackPlan, stop: Arc
                 loaded = true;
                 state.player.add_subtitles(&plan.external_subtitles);
             }
-            let watched_hours: u64 = state.watched_hours.load(Ordering::Relaxed);
-            let current: Activity = activity(&plan, &player_state, unix_now(), watched_hours);
+            let current: Activity = activity(&plan, &player_state, unix_now());
             if !state.discord_enabled.load(Ordering::Relaxed) {
                 // Turned off in the settings, possibly while playing.
                 if shown.take().is_some() {
@@ -131,7 +129,7 @@ pub async fn run(app: AppHandle, session: Session, plan: PlaybackPlan, stop: Arc
 
 fn emit<T: Serialize + Clone>(app: &AppHandle, event: &str, payload: &T) {
     if let Err(error) = app.emit(event, payload) {
-        eprintln!("gellyfin: cannot send {event} to the UI: {error}");
+        eprintln!("cnida: cannot send {event} to the UI: {error}");
     }
 }
 
@@ -144,7 +142,7 @@ async fn report(
     paused: bool,
 ) {
     if let Err(error) = session.report_playback(event, plan, position, paused).await {
-        eprintln!("gellyfin: playback report {event:?} failed: {error}");
+        eprintln!("cnida: playback report {event:?} failed: {error}");
     }
 }
 
@@ -153,7 +151,7 @@ pub async fn stop(slot: &mut MutexGuard<'_, Option<ActivePlayback>>, reason: Sto
     if let Some(active) = slot.take() {
         active.stop.request(reason);
         if let Err(error) = active.task.await {
-            eprintln!("gellyfin: playback task failed: {error}");
+            eprintln!("cnida: playback task failed: {error}");
         }
     }
 }
@@ -172,7 +170,7 @@ pub async fn shut_down(app: &AppHandle) {
         .await
         .is_err()
     {
-        eprintln!("gellyfin: stopping playback timed out");
+        eprintln!("cnida: stopping playback timed out");
     }
 }
 
@@ -180,10 +178,9 @@ async fn end_session(state: &AppState) {
     // Forgotten first: a play arriving meanwhile finds no session instead of a dying token.
     let session: Option<Session> = state.session.write().await.take();
     stop_active(state).await;
-    state.watched_hours.store(0, Ordering::Relaxed);
     if let Some(session) = session {
         if let Err(error) = session.logout().await {
-            eprintln!("gellyfin: logout failed: {error}");
+            eprintln!("cnida: logout failed: {error}");
         }
     }
 }
@@ -195,7 +192,7 @@ pub async fn sign_out(app: &AppHandle) {
         .await
         .is_err()
     {
-        eprintln!("gellyfin: sign-out timed out");
+        eprintln!("cnida: sign-out timed out");
         // The token could not be revoked in time; at least drop it from memory.
         state.session.write().await.take();
     }
@@ -253,6 +250,8 @@ mod tests {
             media_source_id: "m".to_owned(),
             play_session_id: "p".to_owned(),
             stream_url: "u".to_owned(),
+            hls: false,
+            transcoding: false,
             external_subtitles: Vec::new(),
             start_seconds: 0.0,
             title: "Lost · S1:E2 · Pilot".to_owned(),
@@ -263,6 +262,7 @@ mod tests {
             next_id: None,
             segments: Vec::new(),
             audio_only: false,
+            series_id: None,
         }
     }
 
@@ -270,7 +270,7 @@ mod tests {
     fn activity_shares_an_https_poster() {
         let plan: PlaybackPlan =
             plan_with_poster(Some("https://media.example/Items/i/Images/Primary"));
-        let shown: Activity = activity(&plan, &player_state(false, false), 0, 0);
+        let shown: Activity = activity(&plan, &player_state(false, false), 0);
         assert_eq!(
             shown.image_url.as_deref(),
             Some("https://media.example/Items/i/Images/Primary")
@@ -281,7 +281,7 @@ mod tests {
     fn activity_hides_an_http_poster() {
         let plan: PlaybackPlan =
             plan_with_poster(Some("http://192.168.1.10:8096/Items/i/Images/Primary"));
-        let shown: Activity = activity(&plan, &player_state(false, false), 0, 0);
+        let shown: Activity = activity(&plan, &player_state(false, false), 0);
         assert_eq!(shown.image_url, None);
     }
 
@@ -291,9 +291,7 @@ mod tests {
         let mut state: PlayerState = player_state(false, false);
         state.position = 600.9;
         state.duration = 2520.0;
-        let shown: Activity = activity(&plan, &state, 10_000, 1234);
-        assert_eq!(shown.watched_hours, Some(1234));
-        assert_eq!(activity(&plan, &state, 10_000, 0).watched_hours, None);
+        let shown: Activity = activity(&plan, &state, 10_000);
         assert_eq!((shown.start_unix, shown.end_unix), (9_400, 11_920));
         assert_eq!(shown.title, "Lost");
         assert_eq!(shown.detail.as_deref(), Some("S1:E2 · Pilot"));

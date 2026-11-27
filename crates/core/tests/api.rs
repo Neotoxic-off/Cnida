@@ -1,17 +1,17 @@
 //! The client against a fake Jellyfin server: every request shape and every error path.
 #![allow(clippy::unwrap_used)] // test helpers may panic: a failed setup is a failed test
 
-use gellyfin_core::models::{
+use cnida_core::models::{
     ItemKind, ItemsPage, LibraryQuery, LibrarySort, MediaItem, PlaybackPlan, UserData,
 };
-use gellyfin_core::{ApiError, Device, PlaybackEvent, SavedSession, Server, Session};
+use cnida_core::{ApiError, Device, PlaybackEvent, SavedSession, Server, Session};
 use serde_json::{json, Value};
 use wiremock::matchers::{body_json, body_partial_json, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 const USER_ID: &str = "u1";
 const TOKEN: &str = "tok123";
-const AUTH: &str = "MediaBrowser Client=\"Gellyfin\", Device=\"TestPC\", DeviceId=\"gellyfin-testpc\", Version=\"0.1.0\", Token=\"tok123\"";
+const AUTH: &str = "MediaBrowser Client=\"Cnida\", Device=\"TestPC\", DeviceId=\"gellyfin-testpc\", Version=\"0.1.0\", Token=\"tok123\"";
 
 fn device() -> Device {
     Device::from_host_name("TestPC")
@@ -31,6 +31,10 @@ async fn fake_server(version: &str) -> MockServer {
 }
 
 async fn signed_in(server: &MockServer) -> Session {
+    signed_in_as(server, device()).await
+}
+
+async fn signed_in_as(server: &MockServer, device: Device) -> Session {
     Mock::given(method("POST"))
         .and(path("/Users/AuthenticateByName"))
         .and(body_json(json!({ "Username": "neo", "Pw": "secret" })))
@@ -40,7 +44,7 @@ async fn signed_in(server: &MockServer) -> Session {
         })))
         .mount(server)
         .await;
-    let connected: Server = Server::connect(&server.uri(), device()).await.unwrap();
+    let connected: Server = Server::connect(&server.uri(), device).await.unwrap();
     connected.login("neo", "secret").await.unwrap()
 }
 
@@ -170,7 +174,10 @@ async fn library_items_are_paged_and_filtered() {
         .and(query_param("userId", USER_ID))
         .and(query_param("parentId", "lib1"))
         .and(query_param("recursive", "true"))
-        .and(query_param("includeItemTypes", "Movie,Series,Video,BoxSet,Playlist,MusicAlbum"))
+        .and(query_param(
+            "includeItemTypes",
+            "Movie,Series,Video,BoxSet,Playlist,MusicAlbum",
+        ))
         .and(query_param("sortBy", "DateCreated,SortName"))
         .and(query_param("sortOrder", "Descending"))
         .and(query_param("filters", "IsUnplayed"))
@@ -189,10 +196,7 @@ async fn library_items_are_paged_and_filtered() {
         year: Some(1999),
         min_rating: Some(7.0),
     };
-    let page: ItemsPage = session
-        .library_items("lib1", &query, 60, 30)
-        .await
-        .unwrap();
+    let page: ItemsPage = session.library_items("lib1", &query, 60, 30).await.unwrap();
     assert_eq!(page.items.len(), 2);
     assert_eq!(page.total_record_count, 2);
 }
@@ -315,9 +319,9 @@ async fn watch_stats_ask_for_played_items_and_add_them_up() {
         ]})))
         .mount(&server)
         .await;
-    let stats: gellyfin_core::models::WatchStats = session.watch_stats().await.unwrap();
+    let stats: cnida_core::models::WatchStats = session.watch_stats().await.unwrap();
     assert_eq!((stats.movie_count, stats.episode_count), (1, 1));
-    assert_eq!(stats.total_hours(), 3);
+    assert_eq!(stats.total_ticks, 108_000_000_000);
     assert_eq!(stats.genres[0].name, "Horror");
 }
 
@@ -417,7 +421,7 @@ async fn mount_episode(server: &MockServer, media_sources: Value) {
         "GET",
         "/Items/ep1",
         json!({
-            "Id": "ep1", "Name": "Pilot", "Type": "Episode", "SeriesName": "Lost",
+            "Id": "ep1", "Name": "Pilot", "Type": "Episode", "SeriesName": "Lost", "SeriesId": "s1",
             "ParentIndexNumber": 1, "IndexNumber": 2,
             "UserData": { "PlaybackPositionTicks": 900000000 }
         }),
@@ -464,7 +468,13 @@ async fn playback_plan_streams_the_original_file_and_resumes() {
     assert_eq!(plan.play_session_id, "ps1");
     assert_eq!(plan.headline, "Lost");
     assert_eq!(plan.detail.as_deref(), Some("S1:E2 · Pilot"));
-    assert_eq!(plan.poster_url, None);
+    assert_eq!(
+        plan.poster_url,
+        Some(format!(
+            "{base}/Items/s1/Images/Primary?fillWidth=512&quality=90"
+        ))
+    );
+    assert_eq!(plan.series_id.as_deref(), Some("s1"));
     assert_eq!(plan.external_subtitles.len(), 2);
     assert_eq!(
         plan.external_subtitles[0].url,
@@ -476,6 +486,88 @@ async fn playback_plan_streams_the_original_file_and_resumes() {
 
     let from_start: PlaybackPlan = session.playback_plan("ep1", false, None).await.unwrap();
     assert_eq!(from_start.start_seconds, 0.0);
+}
+
+/// A web player session whose PlaybackInfo request must carry the browser device profile.
+async fn web_player_with_sources(server: &MockServer, media_sources: Value) -> Session {
+    let session: Session = signed_in_as(server, device().with_web_player()).await;
+    Mock::given(method("POST"))
+        .and(path("/Items/ep1/PlaybackInfo"))
+        .and(authorized)
+        .and(body_partial_json(json!({ "DeviceProfile": {
+            "SubtitleProfiles": [{ "Format": "vtt", "Method": "External" }]
+        } })))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "MediaSources": media_sources, "PlaySessionId": "ps1" })),
+        )
+        .mount(server)
+        .await;
+    mount_episode(server, json!([])).await;
+    session
+}
+
+#[tokio::test]
+async fn web_player_direct_plays_with_the_token_in_the_url() {
+    let server: MockServer = fake_server("10.10.3").await;
+    let session: Session = web_player_with_sources(
+        &server,
+        json!([{
+            "Id": "ms1", "SupportsDirectPlay": true,
+            "MediaStreams": [
+                { "Type": "Subtitle", "Index": 3, "Codec": "subrip", "IsExternal": true }
+            ]
+        }]),
+    )
+    .await;
+
+    let plan: PlaybackPlan = session.playback_plan("ep1", true, None).await.unwrap();
+    let base: String = server.uri();
+    assert_eq!(
+        plan.stream_url,
+        format!("{base}/Videos/ep1/stream?static=true&mediaSourceId=ms1&api_key={TOKEN}")
+    );
+    assert!(!plan.hls);
+    assert!(!plan.transcoding);
+    assert_eq!(
+        plan.external_subtitles[0].url,
+        format!("{base}/Videos/ep1/ms1/Subtitles/3/Stream.vtt?api_key={TOKEN}")
+    );
+}
+
+#[tokio::test]
+async fn web_player_plays_the_server_transcode_otherwise() {
+    let server: MockServer = fake_server("10.10.3").await;
+    let transcode: &str = "/videos/ep1/master.m3u8?MediaSourceId=ms1&ApiKey=tok123";
+    let session: Session = web_player_with_sources(
+        &server,
+        json!([{
+            "Id": "ms1", "SupportsDirectPlay": false,
+            "TranscodingUrl": transcode, "TranscodingSubProtocol": "hls"
+        }]),
+    )
+    .await;
+
+    let plan: PlaybackPlan = session.playback_plan("ep1", true, None).await.unwrap();
+    assert_eq!(plan.stream_url, format!("{}{transcode}", server.uri()));
+    assert!(plan.hls);
+    assert!(plan.transcoding);
+}
+
+#[tokio::test]
+async fn web_player_refuses_sources_it_cannot_play() {
+    for source in [
+        json!({ "Id": "ms1" }),
+        json!({ "Id": "ms1", "TranscodingUrl": "//evil.example/x.m3u8" }),
+        json!({ "Id": "ms1", "TranscodingUrl": "https://evil.example/x.m3u8" }),
+    ] {
+        let server: MockServer = fake_server("10.10.3").await;
+        let session: Session = web_player_with_sources(&server, json!([source])).await;
+        assert_eq!(
+            session.playback_plan("ep1", true, None).await.unwrap_err(),
+            ApiError::NotPlayable
+        );
+    }
 }
 
 #[tokio::test]

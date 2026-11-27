@@ -39,8 +39,6 @@ pub struct Activity {
     pub image_url: Option<String>,
     /// Whether playback is paused.
     pub paused: bool,
-    /// Whole hours the user has watched in total, when known.
-    pub watched_hours: Option<u64>,
     /// Unix time at which playback would have started at the current speed.
     pub start_unix: i64,
     /// Unix time at which playback will end.
@@ -109,9 +107,6 @@ fn activity_body(activity: &Activity) -> ActivityBody<'_> {
     let parts: Vec<String> = [
         activity.paused.then(|| "Paused".to_owned()),
         activity.detail.clone(),
-        activity
-            .watched_hours
-            .map(|hours: u64| -> String { format!("{hours}h watched") }),
     ]
     .into_iter()
     .flatten()
@@ -224,7 +219,7 @@ fn worker(app_id: &str, updates: Receiver<Option<Activity>>) {
             // Discord closed or not started yet: retry on each update.
             match connect(app_id) {
                 Ok(open) => pipe = Some(open),
-                Err(error) => eprintln!("gellyfin: Discord is not reachable: {error}"),
+                Err(error) => eprintln!("cnida: Discord is not reachable: {error}"),
             }
         }
         if let Some(open) = pipe.as_mut() {
@@ -232,16 +227,16 @@ fn worker(app_id: &str, updates: Receiver<Option<Activity>>) {
             let command: Value = activity_command(std::process::id(), update.as_ref(), nonce);
             match exchange(open, OP_FRAME, &command) {
                 Ok(reply) if reply.contains("\"evt\":\"ERROR\"") => {
-                    eprintln!("gellyfin: Discord refused the activity: {reply}");
+                    eprintln!("cnida: Discord refused the activity: {reply}");
                 }
                 Ok(_) => eprintln!(
-                    "gellyfin: Discord presence sent ({})",
+                    "cnida: Discord presence sent ({})",
                     command
                         .pointer("/args/activity/details")
                         .unwrap_or(&Value::Null)
                 ),
                 Err(error) => {
-                    eprintln!("gellyfin: lost the connection to Discord: {error}");
+                    eprintln!("cnida: lost the connection to Discord: {error}");
                     pipe = None;
                 }
             }
@@ -286,13 +281,12 @@ mod tests {
             detail: Some("S1:E2 · Pilot".to_owned()),
             image_url: Some("https://tv.example/Items/s1/Images/Primary".to_owned()),
             paused: false,
-            watched_hours: None,
             start_unix: 1_000,
             end_unix: 3_520,
         }
     }
 
-    /// Needs Discord running: `cargo test -p gellyfin -- --ignored live`.
+    /// Needs Discord running: `cargo test -p cnida-app -- --ignored live`.
     /// Only says hello; it shows nothing on the profile.
     #[test]
     #[ignore = "needs a running Discord client"]
@@ -302,7 +296,7 @@ mod tests {
     }
 
     /// Shows a real activity on the profile for a few seconds and prints Discord's answers:
-    /// `cargo test -p gellyfin -- --ignored --nocapture live_discord_shows`.
+    /// `cargo test -p cnida-app -- --ignored --nocapture live_discord_shows`.
     #[test]
     #[ignore = "needs a running Discord client and shows on the profile"]
     fn live_discord_shows_an_activity() {
@@ -313,11 +307,10 @@ mod tests {
             .unwrap()
             .as_secs() as i64;
         let probe: Activity = Activity {
-            title: "Gellyfin connection test".to_owned(),
+            title: "Cnida connection test".to_owned(),
             detail: Some("S1:E2 · Pilot".to_owned()),
-            image_url: std::env::var("GELLYFIN_PROBE_IMAGE").ok(),
+            image_url: std::env::var("CNIDA_PROBE_IMAGE").ok(),
             paused: false,
-            watched_hours: Some(1234),
             start_unix: now - 600,
             end_unix: now + 1920,
         };
@@ -406,24 +399,7 @@ mod tests {
     }
 
     #[test]
-    fn watched_hours_join_the_second_line() {
-        let proud: Activity = Activity {
-            watched_hours: Some(1234),
-            ..activity()
-        };
-        let body: Value = activity_command(1, Some(&proud), 1);
-        assert_eq!(
-            body["args"]["activity"]["state"],
-            "S1:E2 · Pilot · 1234h watched"
-        );
-        let bare: Activity = Activity {
-            detail: None,
-            ..proud
-        };
-        assert_eq!(
-            activity_command(1, Some(&bare), 1)["args"]["activity"]["state"],
-            "1234h watched"
-        );
+    fn playing_without_detail_says_playing() {
         let nothing: Activity = Activity {
             detail: None,
             ..activity()

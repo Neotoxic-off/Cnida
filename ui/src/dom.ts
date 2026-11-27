@@ -1,5 +1,7 @@
 // Small typed DOM helpers. Text always goes through text nodes, never through HTML parsing.
 
+import { arrowTarget } from "./format.ts";
+
 export type Child = Node | string | null;
 
 export type IconName =
@@ -122,4 +124,18 @@ export function iconButton(name: IconName, label: string, onClick: () => void): 
   const element: HTMLButtonElement = button("icon-button", onClick);
   setIcon(element, name, label);
   return element;
+}
+
+/** Arrow keys, Home and End move the focus between the enabled buttons of `container`. */
+export function arrowNavigation(container: HTMLElement): void {
+  container.addEventListener("keydown", (event: KeyboardEvent): void => {
+    const items: HTMLButtonElement[] = [...container.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")];
+    const focused: Element | null = document.activeElement;
+    const index: number = items.findIndex((item: HTMLButtonElement): boolean => item === focused);
+    const target: number | null = arrowTarget(event.key, index, items.length);
+    if (target !== null) {
+      event.preventDefault();
+      items[target]?.focus();
+    }
+  });
 }

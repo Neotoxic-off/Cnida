@@ -1,10 +1,11 @@
 // The settings page: playback preferences, Discord, and the saved accounts.
 
 import * as api from "./api.ts";
+import { isMobile } from "./chrome.ts";
 import { button, h } from "./dom.ts";
 import { errorMessage } from "./format.ts";
 import { loadPrefs, savePrefs, type Prefs } from "./prefs.ts";
-import { COLOURS, currentLook, LOOK_CHANGED, previewLook, THEMES, type Look } from "./theme.ts";
+import { COLOURS, currentLook, LOOK_CHANGED, previewLook, type Look } from "./theme.ts";
 import type { AccountInfo, AppContext } from "./types.ts";
 
 /** Language codes as video files carry them, with the name shown to the user. */
@@ -21,41 +22,13 @@ const LANGUAGES: readonly (readonly [string, string])[] = [
   ["rus", "Russian"],
 ];
 
-/** A small drawing of the app in a theme: the theme's own styles shape it. */
-function thumbnail(theme: string): HTMLElement {
-  const thumb: HTMLElement = h(
-    "span",
-    "theme-thumb",
-    h("span", "thumb-bar"),
-    h("span", "thumb-hero", h("span", "thumb-button")),
-    h("span", "thumb-cards", h("i", ""), h("i", ""), h("i", ""), h("i", ""), h("i", "")),
-    h("span", "thumb-nav"),
-  );
-  // The drawing wears the theme, not the card: the name under it keeps the look of the page.
-  thumb.dataset["theme"] = theme;
-  return thumb;
-}
-
 /** Marks the look of the latest settings page; earlier pages are gone and need no update. */
 let markLook: () => void = (): void => {};
 // The preview can end from its bar, on any page: keep the marks in step with the screen.
 document.addEventListener(LOOK_CHANGED, (): void => markLook());
 
-/** Theme cards and colour swatches. Picking one tries it on the whole app first. */
+/** Colour swatches. Picking one tries it on the whole app first. */
 function appearance(): HTMLElement {
-  const cards: HTMLButtonElement[] = THEMES.map(
-    ([name, label, detail]: readonly [string, string, string]): HTMLButtonElement => {
-      const card: HTMLButtonElement = button(
-        "theme-card",
-        (): void => previewLook({ theme: name }),
-        thumbnail(name),
-        h("span", "settings-label", label),
-        h("span", "muted", detail),
-      );
-      card.dataset["name"] = name;
-      return card;
-    },
-  );
   const swatches: HTMLButtonElement[] = COLOURS.map(([name, label]: readonly [string, string]): HTMLButtonElement => {
     const swatch: HTMLButtonElement = button("swatch", (): void => previewLook({ colour: name }));
     swatch.dataset["colour"] = name;
@@ -66,14 +39,6 @@ function appearance(): HTMLElement {
 
   function mark(): void {
     const look: Look = currentLook();
-    for (const card of cards) {
-      card.setAttribute("aria-pressed", String(card.dataset["name"] === look.theme));
-      // Thumbnails show each theme in the colour on screen.
-      const thumb: HTMLElement | null = card.querySelector<HTMLElement>(".theme-thumb");
-      if (thumb !== null) {
-        thumb.dataset["colour"] = look.colour;
-      }
-    }
     for (const swatch of swatches) {
       swatch.setAttribute("aria-pressed", String(swatch.dataset["colour"] === look.colour));
     }
@@ -85,9 +50,8 @@ function appearance(): HTMLElement {
     "section",
     "settings-group",
     h("h2", "", "Appearance"),
-    h("p", "muted", "Pick a theme or a colour to try it on the whole app, then apply or cancel."),
-    h("div", "theme-grid", ...cards),
-    row("Colour", "Used for buttons, progress and highlights.", h("div", "swatches", ...swatches)),
+    h("p", "muted", "Pick a colour to try it on the whole app, then apply or cancel."),
+    row("Colour", "Used for buttons, selections and highlights.", h("div", "swatches", ...swatches)),
   );
 }
 
@@ -165,7 +129,7 @@ export async function settingsView(context: AppContext): Promise<HTMLElement> {
       ),
       row(
         "Subtitles",
-        "Picking a track in the player updates this.",
+        "A track picked in the player is kept for that show only.",
         languageSelect("Subtitles", prefs.subtitleLang, [["off", "Off"]], (value: string): void => {
           savePrefs({ subtitleLang: value });
         }),
@@ -177,27 +141,33 @@ export async function settingsView(context: AppContext): Promise<HTMLElement> {
           savePrefs({ autoplayNext: next });
         }),
       ),
-      row(
-        "Start videos in fullscreen",
-        "Leave fullscreen with F or Esc.",
-        onOff("Start videos in fullscreen", prefs.startFullscreen, (next: boolean): void => {
-          savePrefs({ startFullscreen: next });
-        }),
-      ),
+      // Mobile browsers only allow fullscreen from a tap.
+      isMobile()
+        ? null
+        : row(
+            "Start videos in fullscreen",
+            "Leave fullscreen with F or Esc.",
+            onOff("Start videos in fullscreen", prefs.startFullscreen, (next: boolean): void => {
+              savePrefs({ startFullscreen: next });
+            }),
+          ),
     ),
-    h(
-      "section",
-      "settings-group",
-      h("h2", "", "Discord"),
-      row(
-        "Show what I am watching",
-        "Appears on your Discord profile while a video plays.",
-        onOff("Show what I am watching on Discord", prefs.discordOptIn, (next: boolean): void => {
-          savePrefs({ discordOptIn: next });
-          api.setDiscordEnabled(next).catch((error: unknown): void => context.notify(errorMessage(error)));
-        }),
-      ),
-    ),
+    // The Discord app runs on desktops only.
+    isMobile()
+      ? null
+      : h(
+          "section",
+          "settings-group",
+          h("h2", "", "Discord"),
+          row(
+            "Show what I am watching",
+            "Appears on your Discord profile while a video plays. With an https server, the poster link shows its address.",
+            onOff("Show what I am watching on Discord", prefs.discordOptIn, (next: boolean): void => {
+              savePrefs({ discordOptIn: next });
+              api.setDiscordEnabled(next).catch((error: unknown): void => context.notify(errorMessage(error)));
+            }),
+          ),
+        ),
     h(
       "section",
       "settings-group",

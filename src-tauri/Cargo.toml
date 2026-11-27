@@ -1,5 +1,5 @@
 [package]
-name = "gellyfin"
+name = "cnida"
 description = "A Jellyfin client for Windows. Because good media servers gel."
 version.workspace = true
 edition.workspace = true
@@ -8,20 +8,31 @@ license.workspace = true
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+[lib]
+# The mobile apps load the library; the desktop binary in main.rs links it like any crate.
+name = "cnida_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
 [dependencies]
-gellyfin-core = { path = "../crates/core" }
-keyring = "4"
-libmpv2 = "7"
-raw-window-handle = "0.6"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+cnida-app = { path = "../crates/app" }
 tauri = { version = "2", features = [] }
-tokio = { version = "1", features = ["time", "sync"] }
 
 [features]
 # Always on: the UI is embedded in the binary, no dev server is involved.
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
 
-[lints]
-workspace = true
+# The workspace lints, except `unsafe_code`: Tauri's `mobile_entry_point` exports the app's
+# start symbol with `#[no_mangle]`, which counts as unsafe. Only this entry crate allows it;
+# the app logic lives in crates/app under `forbid`.
+[lints.rust]
+unsafe_code = "allow"
+# Off here only: the house rule asks for docs on a library's public API, and this crate is
+# no library; the `start_app` that `mobile_entry_point` generates on iOS carries no doc.
+missing_docs = "allow"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
