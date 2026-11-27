@@ -26,7 +26,7 @@ files with libmpv, without transcoding. Needs a Jellyfin server, 10.9 or newer.
 ## Install
 
 Download the archive for your system from the
-[releases](https://github.com/Neotoxic-off/Gellyfin/releases).
+[releases](https://github.com/Neotoxic-off/Cnida/releases).
 
 - **Windows**: unzip and run `cnida.exe`. Keep `libmpv-2.dll` next to it.
 - **Linux, macOS**: experimental and untested. They need mpv installed (`libmpv`).
