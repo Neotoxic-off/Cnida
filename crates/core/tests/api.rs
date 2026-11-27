@@ -11,7 +11,11 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 const USER_ID: &str = "u1";
 const TOKEN: &str = "tok123";
-const AUTH: &str = "MediaBrowser Client=\"Cnida\", Device=\"TestPC\", DeviceId=\"gellyfin-testpc\", Version=\"0.1.0\", Token=\"tok123\"";
+const AUTH: &str = concat!(
+    "MediaBrowser Client=\"Cnida\", Device=\"TestPC\", DeviceId=\"gellyfin-testpc\", Version=\"",
+    env!("CARGO_PKG_VERSION"),
+    "\", Token=\"tok123\""
+);
 
 fn device() -> Device {
     Device::from_host_name("TestPC")

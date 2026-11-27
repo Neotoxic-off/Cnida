@@ -5,8 +5,9 @@
 *Pronounced "NY-dah" (/ˈnaɪdə/): the C is silent.* A cnida is the stinging cell that gives
 jellyfish their family name, Cnidaria.
 
-A desktop client for [Jellyfin](https://jellyfin.org), written in Rust. It plays the original
-files with libmpv, without transcoding. Needs a Jellyfin server, 10.9 or newer.
+A client for [Jellyfin](https://jellyfin.org), written in Rust. On the desktop it plays the
+original files with libmpv, without transcoding; on Android it plays in the app and the server
+converts what the phone cannot read. Needs a Jellyfin server, 10.9 or newer.
 
 ![Home](docs/screenshots/home.png)
 
@@ -16,16 +17,19 @@ files with libmpv, without transcoding. Needs a Jellyfin server, 10.9 or newer.
 
 ## Features
 
-- **Browse**: libraries with sort and filters, search, favorites, collections, playlists,
-  music albums, cast pages, similar titles, trailers, shuffle.
-- **Play**: resume, next episode, skip intro, chapters, speed, audio and subtitle tracks,
-  subtitle size and timing, choice of version.
+- **Browse**: Continue watching and Next up first, libraries with sort and filters that stay
+  as you left them, search as you type, favorites, collections, playlists, music albums,
+  cast pages, similar titles, trailers, shuffle. Mark an episode watched from the season list.
+- **Play**: resume, next episode, skip intro, chapters, speed, audio and subtitle tracks
+  remembered per show, subtitle size and timing, choice of version.
 - **Account**: password or Quick Connect, up to five saved accounts, settings page.
+- **Look**: a dark theme in the spirit of ElegantFin, with eight accent colours. Full keyboard
+  use: arrow keys in menus and season tabs, shortcuts in every tooltip.
 - **Extras**: watch statistics, Discord Rich Presence.
 
 ## Install
 
-Download the archive for your system from the
+Download the file for your system from the
 [releases](https://github.com/Neotoxic-off/Cnida/releases).
 
 - **Windows**: unzip and run `cnida.exe`. Keep `libmpv-2.dll` next to it.
@@ -48,7 +52,9 @@ cargo run -p cnida --release
 Check your changes with `cargo test`, `cargo clippy --all-targets`, and in `ui`:
 `npm run check` and `npm test`.
 
-Pushing a tag such as `v0.1.0` builds all three systems and publishes a release.
+Pushing a tag such as `v1.0.0` builds every system and publishes a release. The tag must match
+`version` in `src-tauri/tauri.conf.json`. The Android APK is signed with a key kept in the
+`android-release` GitHub environment; iOS is only checked to compile.
 
 ## Good to know
 
