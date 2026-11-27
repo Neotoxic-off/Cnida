@@ -1,7 +1,7 @@
 // Cards, grids, rows and skeletons shared by every view.
 
 import { h, icon, iconButton } from "./dom.ts";
-import { cardSubtitle, cardTitle, imageUrl, imageWidth, isPlayable, progressPercent } from "./format.ts";
+import { cardLabel, cardSubtitle, cardTitle, imageUrl, imageWidth, isPlayable, progressPercent } from "./format.ts";
 import type { AppContext, CardShape, MediaItem, Route } from "./types.ts";
 
 const LAYOUT_WIDTH: Readonly<Record<CardShape, number>> = { poster: 220, wide: 360 };
@@ -45,6 +45,9 @@ export function artwork(
     `artwork ${shape}${square ? " square" : ""}`,
     h("span", "artwork-letter", item.name.slice(0, 1)),
   );
+  // The letter and the progress bar are pictures of the title and the watch state: the label
+  // of the card or row says both in words.
+  frame.setAttribute("aria-hidden", "true");
   const width: number = imageWidth(layoutWidth, window.devicePixelRatio);
   const url: string | null = imageUrl(context.session.serverUrl, item, shape, width);
   if (url !== null) {
@@ -62,7 +65,6 @@ export function artwork(
     const progress: HTMLProgressElement = h("progress", "");
     progress.max = 100;
     progress.value = percent;
-    progress.setAttribute("aria-label", "Watched");
     frame.append(progress);
   }
   return frame;
@@ -83,6 +85,7 @@ export function itemCard(
   );
   card.type = "button";
   card.title = cardTitle(item);
+  card.setAttribute("aria-label", cardLabel(item));
   // The play badge on the artwork plays; the rest of the card opens the item's page.
   card.addEventListener("click", (event: MouseEvent): void => {
     const onPlay: boolean = event.target instanceof Element && event.target.closest(".artwork-play") !== null;

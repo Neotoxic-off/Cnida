@@ -4,6 +4,7 @@ import { test } from "node:test";
 import {
   arrowTarget,
   canResume,
+  cardLabel,
   cardSubtitle,
   cardTitle,
   episodeCode,
@@ -116,6 +117,19 @@ test("episode labels", (): void => {
   assert.equal(cardTitle(item({})), "Alien");
   assert.equal(cardSubtitle(item({})), "1979");
   assert.equal(cardSubtitle(item({ productionYear: null })), "");
+});
+
+test("cardLabel says the title, subtitle and watch state in words", (): void => {
+  assert.equal(cardLabel(item({})), "Alien, 1979");
+  assert.equal(cardLabel(episode), "Lost, S1:E2 · Pilot");
+  assert.equal(
+    cardLabel(item({ userData: { playbackPositionTicks: 0, played: true, isFavorite: false, playedPercentage: null } })),
+    "Alien, 1979, watched",
+  );
+  assert.equal(
+    cardLabel(item({ productionYear: null, userData: { playbackPositionTicks: 0, played: false, isFavorite: false, playedPercentage: 77.1046 } })),
+    "Alien, 77% watched",
+  );
 });
 
 test("a season card names its show above the season", (): void => {

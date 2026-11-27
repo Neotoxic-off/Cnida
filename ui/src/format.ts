@@ -75,6 +75,13 @@ export function cardSubtitle(item: MediaItem): string {
   return item.productionYear === null ? "" : String(item.productionYear);
 }
 
+/** What a screen reader says for a card: its title, subtitle and how far it was watched. */
+export function cardLabel(item: MediaItem): string {
+  const percent: number = Math.round(progressPercent(item));
+  const state: string = item.userData.played ? "watched" : percent > 0 ? `${percent}% watched` : "";
+  return [cardTitle(item), cardSubtitle(item), state].filter((part: string): boolean => part !== "").join(", ");
+}
+
 /** How much of the item was watched, 0 to 100. */
 export function progressPercent(item: MediaItem): number {
   const fromServer: number | null = item.userData.playedPercentage;
